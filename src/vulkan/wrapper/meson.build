@@ -66,10 +66,6 @@ wrapper_features = custom_target(
   depend_files: vk_physical_device_features_gen_depend_files,
 )
 
-adrenotools_dep = dependency(
-  'adrenotools',
-  allow_fallback: true,
-)
 
 wrapper_files = files(
   'wrapper_device.c',
