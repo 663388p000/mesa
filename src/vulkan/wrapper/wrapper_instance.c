@@ -1,4 +1,7 @@
 #include <sys/stat.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "wrapper_private.h"
 #include "wrapper_log.h"
@@ -37,9 +40,8 @@ const struct vk_instance_extension_table wrapper_instance_extensions = {
    .EXT_headless_surface = true,
 };
 
-static const char *layers[] = {
-   "VK_LAYER_KHRONOS_validation"
-};
+#define WRAPPER_VALIDATION_LAYER "VK_LAYER_KHRONOS_validation"
+#define WRAPPER_API_DUMP_LAYER   "VK_LAYER_LUNARG_api_dump"
 
 
 static void *vulkan_library_handle;
@@ -95,38 +97,27 @@ static void init_debug_messenger(VkInstance instance)
   
 }
 
-static void *get_vulkan_handle() 
+/* The wrapper always sits on top of the device's own Vulkan loader
+ * (/system/lib64/libvulkan.so), which in turn loads the vendor's Mali driver.
+ * No custom driver injection / driver version selection exists any more.
+ *
+ * Deliberately NOT falling back to the soname "libvulkan.so": inside the
+ * Wine/Termux environment that name may resolve to a Vulkan loader that picks
+ * this very wrapper again and would recurse forever. */
+static void *get_vulkan_handle(void)
 {
-   char *path = getenv("ADRENOTOOLS_DRIVER_PATH");
-   char *redirect_dir = getenv("ADRENOTOOLS_REDIRECT_DIR");
-   char *name = getenv("ADRENOTOOLS_DRIVER_NAME");
-   char *hooks = getenv("ADRENOTOOLS_HOOKS_PATH");
-#ifdef __TERMUX__
-   if (!hooks)
-      asprintf(&hooks, "%s/%s", getenv("PREFIX"), "lib");
-#endif
-
-   struct stat sb;
-
    init_wrapper_logging();
+   wrapper_crash_log_init();
 
-   if (WRAPPER_LOG_LEVEL(validation)) {
+   if (WRAPPER_LOG_LEVEL(validation) || WRAPPER_LOG_LEVEL(apidump)) {
       has_intercepted_layer_paths = set_layer_paths();
    }
 
-   if (hooks && path && (stat(path, &sb) == 0)) {
-      char *temp;
-      asprintf(&temp, "%s%s", path, "temp");
-      mkdir(temp, S_IRWXU | S_IRWXG);
+   void *handle = dlopen(DEFAULT_VULKAN_PATH, RTLD_NOW | RTLD_LOCAL);
+   if (!handle)
+      WRAPPER_LOG(error, "Cannot load %s: %s", DEFAULT_VULKAN_PATH, dlerror());
 
-      int flags = ADRENOTOOLS_DRIVER_CUSTOM;
-      if (redirect_dir)
-         flags |= ADRENOTOOLS_DRIVER_FILE_REDIRECT;
-         
-      return  adrenotools_open_libvulkan(RTLD_NOW, flags, temp, hooks, path, name, redirect_dir, NULL);
-   }
-   else
-      return dlopen(DEFAULT_VULKAN_PATH, RTLD_NOW | RTLD_LOCAL);
+   return handle;
 }
 
 
@@ -149,7 +140,16 @@ static bool vulkan_library_init()
          dlsym(vulkan_library_handle, "vkEnumerateInstanceLayerProperties");
    }
    else {
-      fprintf(stderr, "%s", dlerror());
+      const char *err = dlerror();
+      fprintf(stderr, "[wrapper] %s\n", err ? err : "cannot load the system Vulkan loader");
+   }
+
+   if (vulkan_library_handle &&
+       (!create_instance || !get_instance_proc_addr ||
+        !enumerate_instance_extension_properties)) {
+      fprintf(stderr, "[wrapper] %s does not export the Vulkan loader entrypoints\n", DEFAULT_VULKAN_PATH);
+      dlclose(vulkan_library_handle);
+      vulkan_library_handle = NULL;
    }
 
    return vulkan_library_handle ? true : false;
@@ -157,8 +157,8 @@ static bool vulkan_library_init()
 
 static VkResult wrapper_vulkan_init()
 {
-   VkExtensionProperties props[VK_INSTANCE_EXTENSION_COUNT];
-   uint32_t prop_count = VK_INSTANCE_EXTENSION_COUNT;
+   VkExtensionProperties *props;
+   uint32_t prop_count = 0;
    VkResult result;
 
    if (supported_instance_extensions)
@@ -167,17 +167,29 @@ static VkResult wrapper_vulkan_init()
    if (!vulkan_library_init())
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
-   result = enumerate_instance_extension_properties(NULL, &prop_count, props);
+   result = enumerate_instance_extension_properties(NULL, &prop_count, NULL);
    if (result != VK_SUCCESS)
       return result;
 
-   supported_instance_extensions = malloc(sizeof(*supported_instance_extensions));
-   if (!supported_instance_extensions)
+   props = malloc((prop_count + 1) * sizeof(*props));
+   if (!props)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   result = enumerate_instance_extension_properties(NULL, &prop_count, props);
+   if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+      free(props);
+      return result;
+   }
+
+   supported_instance_extensions = malloc(sizeof(*supported_instance_extensions));
+   if (!supported_instance_extensions) {
+      free(props);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
 
    *supported_instance_extensions = wrapper_instance_extensions;
 
-   for(int i = 0; i < prop_count; i++) {
+   for (uint32_t i = 0; i < prop_count; i++) {
       int idx;
       for (idx = 0; idx < VK_INSTANCE_EXTENSION_COUNT; idx++) {
          if (strcmp(vk_instance_extensions[idx].extensionName,
@@ -193,6 +205,7 @@ static VkResult wrapper_vulkan_init()
 
    supported_instance_extensions->EXT_debug_utils = false;
 
+   free(props);
    return VK_SUCCESS;
 }
 
@@ -202,6 +215,11 @@ wrapper_EnumerateInstanceVersion(uint32_t* pApiVersion)
 
    if (!vulkan_library_init())
       return vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
+
+   if (!enumerate_instance_version) {
+      *pApiVersion = VK_API_VERSION_1_0;
+      return VK_SUCCESS;
+   }
 
    return enumerate_instance_version(pApiVersion);
 }
@@ -222,6 +240,16 @@ wrapper_EnumerateInstanceExtensionProperties(const char* pLayerName,
                                                      pProperties);
 }
 
+static bool
+extension_in_list(const char **list, uint32_t count, const char *name)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      if (strcmp(list[i], name) == 0)
+         return true;
+   }
+   return false;
+}
+
 static inline void
 set_wrapper_required_extensions(const struct vk_instance *instance,
                                 uint32_t *enable_extension_count,
@@ -229,8 +257,9 @@ set_wrapper_required_extensions(const struct vk_instance *instance,
 {
    uint32_t count = *enable_extension_count;
 #define REQUIRED_EXTENSION(name) \
-   assert (count < VK_INSTANCE_EXTENSION_COUNT); \
-   if (supported_instance_extensions->name) { \
+   if (supported_instance_extensions->name && \
+       !extension_in_list(enable_extensions, count, "VK_" #name)) { \
+      assert (count < VK_INSTANCE_EXTENSION_COUNT); \
       enable_extensions[count++] = "VK_" #name; \
    }
    REQUIRED_EXTENSION(KHR_get_physical_device_properties2);
@@ -282,7 +311,7 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    instance->vk.physical_devices.enumerate = enumerate_physical_device;
    instance->vk.physical_devices.destroy = destroy_physical_device;
 
-   for (int idx = 0; idx < pCreateInfo->enabledExtensionCount; idx++) {
+   for (int idx = 0; idx < VK_INSTANCE_EXTENSION_COUNT; idx++) {
       if (wrapper_instance_extensions.extensions[idx])
          continue;
 
@@ -303,36 +332,73 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       wrapper_application_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
       wrapper_application_info.pApplicationName = "wrapper";
       wrapper_application_info.pEngineName = "wrapper";
-      enumerate_instance_version(&wrapper_application_info.apiVersion);
+      if (enumerate_instance_version)
+         enumerate_instance_version(&wrapper_application_info.apiVersion);
+      else
+         wrapper_application_info.apiVersion = VK_API_VERSION_1_0;
    }
       
    wrapper_create_info.pApplicationInfo = &wrapper_application_info;
    
-   if (WRAPPER_LOG_LEVEL(validation)) {
-      if (!has_intercepted_layer_paths)
-         return vk_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
-         
-      uint32_t layer_count = 0;
-      enumerate_instance_layer_properties(&layer_count, NULL);
-
-      if (layer_count == 0) {
-        WRAPPER_LOG(error, "Failed to find Vulkan Validation layer"); 
-      	return vk_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
+   /* Load whichever debug layers were requested via WRAPPER_LOG_LEVEL:
+    * "validation" -> VK_LAYER_KHRONOS_validation (API-usage errors),
+    * "apidump"    -> VK_LAYER_LUNARG_api_dump (every Vulkan call, very spammy).
+    * Both can be enabled together. */
+   if (WRAPPER_LOG_LEVEL(validation) || WRAPPER_LOG_LEVEL(apidump)) {
+      /* Enumerate available layers (only if the layer-path jailbreak worked). */
+      bool have_validation = false, have_api_dump = false;
+      if (has_intercepted_layer_paths) {
+         uint32_t layer_count = 0;
+         enumerate_instance_layer_properties(&layer_count, NULL);
+         if (layer_count) {
+            VkLayerProperties layer_props[layer_count];
+            enumerate_instance_layer_properties(&layer_count, layer_props);
+            for (uint32_t i = 0; i < layer_count; i++) {
+               if (!strcmp(layer_props[i].layerName, WRAPPER_VALIDATION_LAYER))
+                  have_validation = true;
+               if (!strcmp(layer_props[i].layerName, WRAPPER_API_DUMP_LAYER))
+                  have_api_dump = true;
+            }
+         }
       }
 
-      VkLayerProperties layer_props[layer_count];
-      enumerate_instance_layer_properties(&layer_count, layer_props);
+      bool enable_validation = WRAPPER_LOG_LEVEL(validation) && have_validation;
+      bool enable_api_dump = WRAPPER_LOG_LEVEL(apidump) && have_api_dump;
 
-      for (int i = 0; i < layer_count; i++) {
-         if (!strcmp(layer_props[i].layerName, layers[0])) {
-            wrapper_create_info.enabledLayerCount = 1;
-            wrapper_create_info.ppEnabledLayerNames = layers;
-            const VkBool32 settings_validate_best_practices_arm = VK_TRUE;
-            const VkLayerSettingEXT layer_settings[] = {
-               {layers[0], "validate_best_practices_arm", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &settings_validate_best_practices_arm},
-               {layers[0], "validate_best_practices", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &settings_validate_best_practices_arm}
+      /* If a requested layer can't be set up, warn and continue WITHOUT it --
+       * a game that runs without validation beats one that won't start. Print
+       * to stderr directly since the error log level may not be enabled. */
+      if (WRAPPER_LOG_LEVEL(validation) && !enable_validation)
+         fprintf(stderr, "[wrapper] validation layer requested but unavailable "
+                 "(layer paths %s, layer %s); continuing without it\n",
+                 has_intercepted_layer_paths ? "ok" : "NOT intercepted",
+                 have_validation ? "found" : "not found");
+      if (WRAPPER_LOG_LEVEL(apidump) && !enable_api_dump)
+         fprintf(stderr, "[wrapper] api_dump layer requested but unavailable; "
+                 "continuing without it\n");
+
+      /* The enabled list and settings are read by create_instance() below,
+       * which is outside this block -- give them static lifetime. The layer
+       * name string literals already have static storage. */
+      static const char *enabled_layers[2];
+      uint32_t enabled_layer_count = 0;
+      if (enable_validation)
+         enabled_layers[enabled_layer_count++] = WRAPPER_VALIDATION_LAYER;
+      if (enable_api_dump)
+         enabled_layers[enabled_layer_count++] = WRAPPER_API_DUMP_LAYER;
+
+      if (enabled_layer_count > 0) {
+         wrapper_create_info.enabledLayerCount = enabled_layer_count;
+         wrapper_create_info.ppEnabledLayerNames = enabled_layers;
+
+         /* Best-practices settings only apply to the validation layer. */
+         if (enable_validation) {
+            static const VkBool32 settings_validate_best_practices = VK_TRUE;
+            static const VkLayerSettingEXT layer_settings[] = {
+               {WRAPPER_VALIDATION_LAYER, "validate_best_practices_arm", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &settings_validate_best_practices},
+               {WRAPPER_VALIDATION_LAYER, "validate_best_practices", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &settings_validate_best_practices},
             };
-            VkLayerSettingsCreateInfoEXT layer_settings_info = {
+            static VkLayerSettingsCreateInfoEXT layer_settings_info = {
                VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT, NULL, 2, layer_settings,
             };
             layer_settings_info.pNext = wrapper_create_info.pNext;
@@ -353,8 +419,20 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       return vk_error(NULL, result);
    }
 
-   if (WRAPPER_LOG_LEVEL(validation)) {
+   /* vkCreateDebugUtilsMessengerEXT is an extension command.  This wrapper
+    * deliberately hides VK_EXT_debug_utils from applications (see
+    * wrapper_vulkan_init), so a non-NULL proc address returned by a layer is
+    * not proof that the extension was enabled for this VkInstance.  Calling
+    * it here anyway can enter a partially-built layer dispatch chain (notably
+    * api_dump) and crash before the application reaches vkCreateDevice.
+    * Only create the internal messenger when the instance actually enabled
+    * the extension.
+    */
+   if (WRAPPER_LOG_LEVEL(validation) &&
+       instance->vk.enabled_extensions.EXT_debug_utils) {
       init_debug_messenger(instance->dispatch_handle);
+   } else if (WRAPPER_LOG_LEVEL(validation)) {
+      WRAPPER_LOG(info, "Skipping debug messenger: VK_EXT_debug_utils is not enabled");
    }
    
    vk_instance_dispatch_table_load(&instance->dispatch_table,
@@ -371,12 +449,26 @@ wrapper_DestroyInstance(VkInstance _instance,
                         const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_instance, instance, _instance);
+   PFN_vkDestroyInstance destroy_driver_instance;
+   VkInstance driver_instance;
 
-   if (destroy_debug_utils_messenger)
-      destroy_debug_utils_messenger(instance->dispatch_handle, debugUtilsMessenger, pAllocator);
-      
-   instance->dispatch_table.DestroyInstance(instance->dispatch_handle,
-                                            pAllocator);
+   if (!instance)
+      return;
+
+   driver_instance = instance->dispatch_handle;
+   destroy_driver_instance = instance->dispatch_table.DestroyInstance;
+
+   if (destroy_debug_utils_messenger && debugUtilsMessenger != VK_NULL_HANDLE) {
+      destroy_debug_utils_messenger(driver_instance, debugUtilsMessenger, pAllocator);
+      debugUtilsMessenger = VK_NULL_HANDLE;
+   }
+
+   /* Tears down the physical devices (WSI) while the driver instance
+    * they were enumerated from is still alive, then frees the wrapper side. */
+   vk_instance_finish(&instance->vk);
+   vk_free2(vk_default_allocator(), pAllocator, instance);
+
+   destroy_driver_instance(driver_instance, pAllocator);
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
