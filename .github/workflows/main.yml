@@ -31,6 +31,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install mako PyYAML meson ninja packaging
 
+      - name: Install build dependencies
+        run: |
+         sudo apt-get update
+         sudo apt-get install -y libexpat1-dev cmake pkg-config
+
       - name: Generate Meson Cross File for NDK
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
