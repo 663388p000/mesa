@@ -14,7 +14,7 @@
 #include "vulkan/wsi/wsi_common.h"
 #include "util/simple_mtx.h"
 #include "util/hash_table.h"
-#include "adrenotools/driver.h"
+
 
 extern const struct vk_instance_extension_table wrapper_instance_extensions;
 extern const struct vk_device_extension_table wrapper_device_extensions;
@@ -34,7 +34,7 @@ struct wrapper_physical_device {
    struct vk_physical_device vk;
 
    int dma_heap_fd;
-   int emulate_bcn;
+   
    char *resource_type;
    VkPhysicalDevice dispatch_handle;
    VkPhysicalDeviceProperties2 properties2;
