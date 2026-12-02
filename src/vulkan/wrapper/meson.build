@@ -81,7 +81,6 @@ wrapper_deps = [
   idep_vulkan_lite_runtime,
   idep_vulkan_util,
   idep_vulkan_wsi,
-  adrenotools_dep,
   dep_android,
 ]
 
