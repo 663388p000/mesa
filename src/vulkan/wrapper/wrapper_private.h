@@ -173,6 +173,19 @@ wrapper_setup_device_features(struct wrapper_physical_device *physical_device);
 void
 wrapper_device_memory_destroy_all(struct wrapper_device *device);
 
+/* Destroy one tracked AHardwareBuffer allocation record. */
+void
+wrapper_device_memory_destroy(struct wrapper_device_memory *mem);
+
+uint32_t
+wrapper_select_device_memory_type(struct wrapper_device *device,
+                                  VkMemoryPropertyFlags flags);
+
+VkResult
+wrapper_device_memory_create(struct wrapper_device *device,
+                             const VkAllocationCallbacks *alloc,
+                             struct wrapper_device_memory **out_mem);
+
 /* ---- persistent pipeline cache (wrapper_pipeline_cache.c) ---- */
 struct wrapper_pcache;
 
@@ -222,7 +235,7 @@ void wrapper_emu_finish_device(struct wrapper_device *device);
 /* SPIR-V registry (only filled when an emulation needs the original shader). */
 bool wrapper_emu_wants_shaders(const struct wrapper_device *device);
 void wrapper_emu_add_shader(struct wrapper_device *device, VkShaderModule module,
-                            const uint32_t *code, size_t *size_bytes);
+                            const uint32_t *code, size_t size_bytes);
 void wrapper_emu_remove_shader(struct wrapper_device *device, VkShaderModule module);
 
 /* Graphics pipelines: returns `infos` untouched when nothing has to change. */
