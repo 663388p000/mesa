@@ -15,7 +15,6 @@
 #include "util/simple_mtx.h"
 #include "util/hash_table.h"
 
-#include "wrapper_mali.h"
 
 /* Limit advertised for emulated VK_KHR_push_descriptor. 32 is the common
  * hardware value and comfortably covers what vkd3d/DXVK push. */
@@ -79,7 +78,8 @@ struct wrapper_physical_device {
    struct vk_physical_device vk;
 
    bool is_vkd3d;
-   struct wrapper_mali_info mali;   /* GPU identity read from kbase (/dev/mali0) */
+   int dma_heap_fd;
+   char *resource_type;
    VkPhysicalDevice dispatch_handle;
    VkPhysicalDeviceProperties2 properties2;
    VkPhysicalDeviceDriverProperties driver_properties;
@@ -154,7 +154,12 @@ struct wrapper_device_memory {
    struct AHardwareBuffer *ahardware_buffer;
    struct wrapper_device *device;
    struct list_head link;
+   int fd;
+   void *map_address;
+   size_t map_size;
+   size_t alloc_size;
    VkDeviceMemory dispatch_handle;
+   const VkAllocationCallbacks *alloc;
 };
 
 VkResult enumerate_physical_device(struct vk_instance *_instance);
@@ -183,6 +188,21 @@ wrapper_pcache_handle(struct wrapper_device *device);
 void
 wrapper_pcache_note_created(struct wrapper_device *device, uint32_t count);
 
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo,
+                           const VkAllocationCallbacks *pAllocator,
+                           VkShaderModule *pShaderModule);
+VKAPI_ATTR void VKAPI_CALL
+wrapper_DestroyShaderModule(VkDevice device, VkShaderModule shaderModule,
+                            const VkAllocationCallbacks *pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
+                                uint32_t createInfoCount,
+                                const VkGraphicsPipelineCreateInfo *pCreateInfos,
+                                const VkAllocationCallbacks *pAllocator,
+                                VkPipeline *pPipelines);
+
 /* ---- feature emulation (wrapper_emu.c) ---- */
 struct wrapper_emu_rewrite {
    VkGraphicsPipelineCreateInfo *infos;   /* patched copy of the application's array */
@@ -202,7 +222,7 @@ void wrapper_emu_finish_device(struct wrapper_device *device);
 /* SPIR-V registry (only filled when an emulation needs the original shader). */
 bool wrapper_emu_wants_shaders(const struct wrapper_device *device);
 void wrapper_emu_add_shader(struct wrapper_device *device, VkShaderModule module,
-                            const uint32_t *code, size_t size_bytes);
+                            const uint32_t *code, size_t *size_bytes);
 void wrapper_emu_remove_shader(struct wrapper_device *device, VkShaderModule module);
 
 /* Graphics pipelines: returns `infos` untouched when nothing has to change. */
@@ -222,6 +242,6 @@ void wrapper_emu_fixup_module(const struct wrapper_device *device,
 /* Applies the driver-specific SPIR-V workarounds (shared with
  * wrapper_CreateShaderModule). */
 void wrapper_shader_driver_patch(const struct wrapper_device *device,
-                                 uint32_t *code, size_t size_bytes);
+                                 uint32_t *code, size_t *size_bytes);
 
 #endif /* WRAPPER_PRIVATE_H */
