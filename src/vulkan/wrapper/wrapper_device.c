@@ -2,7 +2,6 @@
 
 #include "wrapper_private.h"
 #include "wrapper_log.h"
-#include "wrapper_bcdec.h"
 #include "spirv_patcher.hpp"
 #include "wrapper_entrypoints.h"
 #include "wrapper_trampolines.h"
@@ -36,39 +35,6 @@ const struct vk_device_extension_table wrapper_filter_extensions =
    .KHR_shared_presentable_image = true,
    .EXT_image_compression_control_swapchain = true,
 };
-
-static struct wrapper_buffer *
-get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer) {
-   struct wrapper_buffer *wb = NULL;
-
-   simple_mtx_lock(&device->resource_mutex);
-   wb = _mesa_hash_table_u64_search(device->buffer_table, (uint64_t) buffer);
-   simple_mtx_unlock(&device->resource_mutex);
-
-   return wb;
-}
-
-static struct wrapper_image *
-get_wrapper_image_from_handle(struct wrapper_device *device, VkImage image) {
-   struct wrapper_image *wi = NULL;
-   
-   simple_mtx_lock(&device->resource_mutex);
-   wi = _mesa_hash_table_u64_search(device->image_table, (uint64_t) image);
-   simple_mtx_unlock(&device->resource_mutex);
-   
-   return wi;
-}
-
-static struct wrapper_fence *
-get_wrapper_fence_from_handle(struct wrapper_device *device, VkFence fence) {
-   struct wrapper_fence *wf = NULL;
-
-   simple_mtx_lock(&device->resource_mutex);
-   wf = _mesa_hash_table_u64_search(device->fence_table, (uint64_t) fence);
-   simple_mtx_unlock(&device->resource_mutex);
-
-   return wf;
-}
 
 static void
 wrapper_filter_enabled_extensions(const struct wrapper_device *device,
@@ -253,8 +219,10 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    VkDeviceCreateInfo wrapper_create_info = *pCreateInfo;
    struct vk_device_dispatch_table dispatch_table;
    struct wrapper_device *device;
-   VkPhysicalDeviceFeatures2 *pdf2;
-   VkPhysicalDeviceFeatures *pdf;
+   VkPhysicalDeviceFeatures2 *pdf2 = NULL;
+   VkPhysicalDeviceFeatures *pdf = NULL;
+   VkPhysicalDeviceFeatures enabled_features_copy;
+   VkPhysicalDeviceFeatures2 enabled_features2_copy;
    VkResult result;
    static int wrapper_safe_create_device = -1;
 
@@ -265,12 +233,6 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
 
    list_inithead(&device->command_buffer_list);
    list_inithead(&device->device_memory_list);
-   list_inithead(&device->image_list);
-   list_inithead(&device->buffer_list);
-   list_inithead(&device->fence_list);
-   device->image_table = _mesa_hash_table_u64_create(NULL);
-   device->buffer_table = _mesa_hash_table_u64_create(NULL);
-   device->fence_table = _mesa_hash_table_u64_create(NULL);
    
    simple_mtx_init(&device->resource_mutex, mtx_plain);
    device->physical = physical_device;
@@ -292,6 +254,20 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       return vk_error(physical_device, result);
    }
 
+   result = wrapper_emu_init_device(device);
+   if (result != VK_SUCCESS) {
+      WRAPPER_LOG(error, "Failed to initialize feature emulation, res %d", result);
+      wrapper_DestroyDevice(wrapper_device_to_handle(device), &device->vk.alloc);
+      return vk_error(physical_device, result);
+   }
+
+   device->emu_gs = device->vk.enabled_features.geometryShader;
+   device->emu_gs_point_size =
+      device->vk.enabled_features.shaderTessellationAndGeometryPointSize;
+   device->emu_depth_clip =
+      device->vk.enabled_extensions.EXT_depth_clip_enable &&
+      device->vk.enabled_features.depthClipEnable;
+
    wrapper_filter_enabled_extensions(device,
       &wrapper_enable_extension_count, wrapper_enable_extensions);
    wrapper_append_required_extensions(&device->vk,
@@ -300,9 +276,28 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    wrapper_create_info.enabledExtensionCount = wrapper_enable_extension_count;
    wrapper_create_info.ppEnabledExtensionNames = wrapper_enable_extensions;
    
-   pdf = (void *)pCreateInfo->pEnabledFeatures;
-   pdf2 = __vk_find_struct((void *)pCreateInfo->pNext,
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+   if (pCreateInfo->pEnabledFeatures) {
+      enabled_features_copy = *pCreateInfo->pEnabledFeatures;
+      wrapper_create_info.pEnabledFeatures = &enabled_features_copy;
+      pdf = &enabled_features_copy;
+   }
+
+   /* Clone the Features2 node before masking unsupported driver features. */
+   VkBaseInStructure *prev_feature = NULL;
+   VkBaseInStructure *feature_node = (VkBaseInStructure *)wrapper_create_info.pNext;
+   while (feature_node) {
+      if (feature_node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+         enabled_features2_copy = *(VkPhysicalDeviceFeatures2 *)feature_node;
+         if (prev_feature)
+            prev_feature->pNext = (const VkBaseInStructure *)&enabled_features2_copy;
+         else
+            wrapper_create_info.pNext = &enabled_features2_copy;
+         pdf2 = &enabled_features2_copy;
+         break;
+      }
+      prev_feature = feature_node;
+      feature_node = (VkBaseInStructure *)feature_node->pNext;
+   }
             
 #define DISABLE_FEATURE(f) \
 if (pdf && pdf->f) { \
@@ -388,210 +383,56 @@ if (pdf2 && pdf2->features.f) { \
    return VK_SUCCESS;
 }
 
-static void 
-wrapper_buffer_destroy(struct wrapper_device *device,
-					   struct wrapper_buffer *wb,
-					   const VkAllocationCallbacks *pAllocator)
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer)
 {
-   if (wb == NULL)
-      return;
-
-   simple_mtx_lock(&device->resource_mutex);
-      
-   device->dispatch_table.DestroyBuffer(device->dispatch_handle,
-      wb->dispatch_handle, pAllocator);
-
-   _mesa_hash_table_u64_remove(device->buffer_table, (uint64_t)wb->dispatch_handle);
-   list_del(&wb->link);
-
-   simple_mtx_unlock(&device->resource_mutex);
-   
-   vk_object_free(&device->vk, &device->vk.alloc, wb);
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   return device->dispatch_table.CreateBuffer(device->dispatch_handle,
+                                               pCreateInfo, pAllocator, pBuffer);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_CreateBuffer(VkDevice _device,
-					 const VkBufferCreateInfo *pCreateInfo,
-					 const VkAllocationCallbacks *pAllocator,
-					 VkBuffer *pBuffer)
+wrapper_BindBufferMemory(VkDevice _device, VkBuffer buffer,
+                         VkDeviceMemory memory, VkDeviceSize memoryOffset)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   VkResult res;
-
-   res = device->dispatch_table.CreateBuffer(device->dispatch_handle,
-      pCreateInfo, pAllocator, pBuffer);
-
-   if (res != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to create buffer, res %d", res);
-      return res;
-   }
-
-   simple_mtx_lock(&device->resource_mutex);
-
-   struct wrapper_buffer *wb = vk_object_zalloc(&device->vk, 
-      &device->vk.alloc, sizeof(struct wrapper_buffer), VK_OBJECT_TYPE_BUFFER);
-
-   if (!wb) {
-      WRAPPER_LOG(error, "Failed to allocate wrapper_buffer");
-      simple_mtx_unlock(&device->resource_mutex);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-      
-   wb->device = device;
-   wb->size = pCreateInfo->size;
-   wb->dispatch_handle = *pBuffer;
-
-   list_add(&wb->link, &device->buffer_list);
-   _mesa_hash_table_u64_insert(device->buffer_table, (uint64_t)wb->dispatch_handle, wb);
-
-   simple_mtx_unlock(&device->resource_mutex);
-   
-   return VK_SUCCESS;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_BindBufferMemory(VkDevice _device,
-						 VkBuffer buffer,
-						 VkDeviceMemory memory,
-						 VkDeviceSize memoryOffset)
-{
-   VK_FROM_HANDLE(wrapper_device, device, _device);
-   VkResult res;
-
-   res = device->dispatch_table.BindBufferMemory(device->dispatch_handle,
-      buffer, memory, memoryOffset);
-   
-   if (res != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to bind buffer memory, res %d", res);
-      return res;
-   }
-
-   struct wrapper_buffer *wb = get_wrapper_buffer_from_handle(device, buffer);
-   if (wb == NULL) {
-      WRAPPER_LOG(error, "Failed to query wrapper_buffer");
-      simple_mtx_unlock(&device->resource_mutex);
-      return VK_ERROR_INITIALIZATION_FAILED;
-   }
-
-   wb->memory = memory;
-   wb->offset = memoryOffset;
-
-   return VK_SUCCESS;
+   return device->dispatch_table.BindBufferMemory(device->dispatch_handle,
+                                                   buffer, memory, memoryOffset);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-wrapper_DestroyBuffer(VkDevice _device,
-					  VkBuffer buffer,
-					  const VkAllocationCallbacks *pAllocator)
+wrapper_DestroyBuffer(VkDevice _device, VkBuffer buffer,
+                      const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-
-   struct wrapper_buffer *wb = get_wrapper_buffer_from_handle(device, buffer);
-   wrapper_buffer_destroy(device, wb, pAllocator);
-}
-
-static void 
-wrapper_image_destroy(struct wrapper_device *device,
-					  struct wrapper_image *wi,
-					  const VkAllocationCallbacks *pAllocator)
-{
-   if (wi == NULL)
-      return;
-
-   simple_mtx_lock(&device->resource_mutex);
-      
-   device->dispatch_table.DestroyImage(device->dispatch_handle,
-      wi->dispatch_handle, pAllocator);
-
-   _mesa_hash_table_u64_remove(device->image_table, (uint64_t)wi->dispatch_handle);
-   list_del(&wi->link);
-
-   simple_mtx_unlock(&device->resource_mutex);
-   
-   vk_object_free(&device->vk, &device->vk.alloc, wi);
+   device->dispatch_table.DestroyBuffer(device->dispatch_handle, buffer, pAllocator);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_CreateImage(VkDevice _device,
-					const VkImageCreateInfo *pCreateInfo,
-					const VkAllocationCallbacks *pAllocator,
-					VkImage *pImage)
+wrapper_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator, VkImage *pImage)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   VkResult res;
-   VkImageCreateInfo create_info = *pCreateInfo;
-
-   if (is_emulated_bcn(device->physical, pCreateInfo->format)) {
-      create_info.format = get_format_for_bcn(pCreateInfo->format);
-      if (create_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
-         create_info.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-      patch_image_create_info((VkBaseInStructure *)&create_info, &create_info.format);
-   }
-
-   res = device->dispatch_table.CreateImage(device->dispatch_handle,
-      &create_info, pAllocator, pImage);
-   
-   if (res != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to create image, res %d", res);
-      return res;
-   }
-
-   simple_mtx_lock(&device->resource_mutex);
-
-   struct wrapper_image *wi = vk_object_zalloc(&device->vk,
-      &device->vk.alloc, sizeof(struct wrapper_image), VK_OBJECT_TYPE_IMAGE);
-
-   if (!wi) {
-      WRAPPER_LOG(error, "Failed to allocate wrapper_image");
-      simple_mtx_unlock(&device->resource_mutex);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-
-   wi->device = device;
-   wi->info = *pCreateInfo;
-   wi->dispatch_handle = *pImage;
-
-   list_add(&wi->link, &device->image_list);
-   _mesa_hash_table_u64_insert(device->image_table, (uint64_t)wi->dispatch_handle, wi);
-
-   simple_mtx_unlock(&device->resource_mutex);
-
-   return VK_SUCCESS;
+   return device->dispatch_table.CreateImage(device->dispatch_handle,
+                                              pCreateInfo, pAllocator, pImage);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_CreateImageView(VkDevice _device,
-						const VkImageViewCreateInfo *pCreateInfo,
-						const VkAllocationCallbacks *pAllocator,
-						VkImageView *pView)
+wrapper_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
+                        const VkAllocationCallbacks *pAllocator, VkImageView *pView)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   VkImageViewCreateInfo create_info = *pCreateInfo;
-   VkResult result;
-
-   if (is_emulated_bcn(device->physical, pCreateInfo->format)) {
-      create_info.format = get_format_for_bcn(pCreateInfo->format);
-      patch_image_create_info((VkBaseInStructure *)&create_info, &create_info.format);
-   }
-
-   result = device->dispatch_table.CreateImageView(device->dispatch_handle,
-     &create_info, pAllocator, pView);
-
-   if (result != VK_SUCCESS)
-   	  WRAPPER_LOG(error, "Failed to create image view, res %d", result);   	  
-
-   return result;
+   return device->dispatch_table.CreateImageView(device->dispatch_handle,
+                                                  pCreateInfo, pAllocator, pView);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-wrapper_DestroyImage(VkDevice _device,
-					 VkImage image,
-					 const VkAllocationCallbacks *pAllocator)
+wrapper_DestroyImage(VkDevice _device, VkImage image,
+                     const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-
-   struct wrapper_image *wi = get_wrapper_image_from_handle(device, image);
-   wrapper_image_destroy(device, wi, pAllocator);
+   device->dispatch_table.DestroyImage(device->dispatch_handle, image, pAllocator);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -632,9 +473,6 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
    VkSubmitInfo wrapper_submits[submitCount];
    VkCommandBuffer *command_buffers;
    VkResult result;
-
-   struct wrapper_fence *wf = get_wrapper_fence_from_handle(queue->device, fence);
-
    for (int i = 0; i < submitCount; i++) {
       const VkSubmitInfo *submit_info = &pSubmits[i];
       command_buffers = malloc(sizeof(VkCommandBuffer) *
@@ -642,7 +480,6 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
       for (int j = 0; j < submit_info->commandBufferCount; j++) {
          VK_FROM_HANDLE(wrapper_command_buffer, wcb,
                         submit_info->pCommandBuffers[j]);
-         wcb->fence = wf;
          command_buffers[j] = wcb->dispatch_handle;
          
       }
@@ -667,9 +504,6 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    VkSubmitInfo2 wrapper_submits[submitCount];
    VkCommandBufferSubmitInfo *command_buffers;
    VkResult result;
-
-   struct wrapper_fence *wf = get_wrapper_fence_from_handle(queue->device, fence);
-
    for (int i = 0; i < submitCount; i++) {
       const VkSubmitInfo2 *submit_info = &pSubmits[i];
       command_buffers = malloc(sizeof(VkCommandBufferSubmitInfo) *
@@ -677,7 +511,6 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
       for (int j = 0; j < submit_info->commandBufferInfoCount; j++) {
          VK_FROM_HANDLE(wrapper_command_buffer, wcb,
                         submit_info->pCommandBufferInfos[j].commandBuffer);
-         wcb->fence = wf;
          command_buffers[j] = pSubmits[i].pCommandBufferInfos[j];
          command_buffers[j].commandBuffer = wcb->dispatch_handle;
       }
@@ -694,106 +527,30 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    return result;
 }
 
-static void 
-wrapper_fence_destroy(struct wrapper_device *device,
-					  struct wrapper_fence *wf,
-					  const VkAllocationCallbacks *pAllocator)
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateFence(VkDevice _device, const VkFenceCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator, VkFence *pFence)
 {
-   if (wf == NULL)
-      return;
-
-   simple_mtx_lock(&device->resource_mutex);
-
-   device->dispatch_table.DestroyFence(device->dispatch_handle,
-      wf->dispatch_handle, pAllocator); 
-
-   _mesa_hash_table_u64_remove(device->fence_table, (uint64_t)wf->dispatch_handle);
-   list_del(&wf->link);
-   
-   simple_mtx_unlock(&device->resource_mutex);
-   
-   vk_object_free(&device->vk, &device->vk.alloc, wf);
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   return device->dispatch_table.CreateFence(device->dispatch_handle,
+                                              pCreateInfo, pAllocator, pFence);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_CreateFence(VkDevice _device,
-					const VkFenceCreateInfo *pCreateInfo,
-					const VkAllocationCallbacks *pAllocator,
-					VkFence *pFence)
+wrapper_WaitForFences(VkDevice _device, uint32_t fenceCount,
+                      const VkFence *pFences, VkBool32 waitAll, uint64_t timeout)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-
-   VkResult res = device->dispatch_table.CreateFence(device->dispatch_handle,
-      pCreateInfo, pAllocator, pFence);
-
-   if (res != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to create fence, res %d", res);
-      return res;
-   }
-
-   simple_mtx_lock(&device->resource_mutex);
-   
-   struct wrapper_fence *wf = vk_object_zalloc(&device->vk,
-      &device->vk.alloc, sizeof(struct wrapper_fence), VK_OBJECT_TYPE_FENCE);
-   if (!wf) {
-      WRAPPER_LOG(error, "Failed to allocate wrapper_fence");
-      simple_mtx_unlock(&device->resource_mutex);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-
-   wf->device = device;
-   wf->dispatch_handle = *pFence;
-
-   list_inithead(&wf->staging_buffers_list);
-
-   list_add(&wf->link, &device->fence_list);
-   _mesa_hash_table_u64_insert(device->fence_table, (uint64_t)wf->dispatch_handle, wf);
-
-   simple_mtx_unlock(&device->resource_mutex);
-
-   return VK_SUCCESS;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_WaitForFences(VkDevice _device,
-					  uint32_t fenceCount,
-					  const VkFence *pFences,
-					  VkBool32 waitAll,
-					  uint64_t timeout)
-{
-   VK_FROM_HANDLE(wrapper_device, device, _device);
-   VkResult res;
-
-   res = device->dispatch_table.WaitForFences(device->dispatch_handle,
-     fenceCount, pFences, waitAll, timeout);
-
-   if (res != VK_SUCCESS || device->physical->emulate_bcn < 2)
-      return res;
-
-   for (uint32_t i = 0; i < fenceCount; i++) {
-      struct wrapper_fence *wf = get_wrapper_fence_from_handle(device, pFences[i]);
-      list_for_each_entry_safe(struct wrapper_buffer, wb,
-                               &wf->staging_buffers_list, link)
-      {
-         VkDeviceMemory memory = wb->memory;
-         wrapper_buffer_destroy(device, wb, NULL);
-         device->dispatch_table.FreeMemory(device->dispatch_handle,
-            memory, NULL);
-      }
-   }
-
-   return res;
+   return device->dispatch_table.WaitForFences(device->dispatch_handle,
+                                                fenceCount, pFences, waitAll, timeout);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-wrapper_DestroyFence(VkDevice _device,
-					 VkFence fence,
-					 const VkAllocationCallbacks *pAllocator)
+wrapper_DestroyFence(VkDevice _device, VkFence fence,
+                     const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-
-   struct wrapper_fence *wf = get_wrapper_fence_from_handle(device, fence);
-   wrapper_fence_destroy(device, wf, pAllocator);
+   device->dispatch_table.DestroyFence(device->dispatch_handle, fence, pAllocator);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -812,42 +569,94 @@ wrapper_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       wcb->dispatch_handle, commandBufferCount, command_buffers);
 }
 
+void
+wrapper_shader_driver_patch(const struct wrapper_device *device,
+                            uint32_t *code, size_t *size_bytes)
+{
+   static int no_remove_clip_distance = -1;
+   static int no_patch_opconstcomp = -1;
+
+   if (device->physical->driver_properties.driverID != VK_DRIVER_ID_ARM_PROPRIETARY)
+      return;
+
+   if (no_remove_clip_distance == -1)
+      no_remove_clip_distance = getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE") &&
+                                atoi(getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE"));
+   if (no_patch_opconstcomp == -1)
+      no_patch_opconstcomp = getenv("WRAPPER_NO_PATCH_OPCONSTCOMP") &&
+                             atoi(getenv("WRAPPER_NO_PATCH_OPCONSTCOMP"));
+
+   if (!no_patch_opconstcomp)
+      patch_OpConstantComposite_to_OpSpecConstantComposite(code, (uint32_t)*size_bytes);
+   if (!no_remove_clip_distance)
+      remove_ClipDistance_CullDistance(code, size_bytes);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateShaderModule(VkDevice _device,
-						   const VkShaderModuleCreateInfo *pCreateInfo,
-						   const VkAllocationCallbacks *pAllocator,
-						   VkShaderModule *pShaderModule)
+                           const VkShaderModuleCreateInfo *pCreateInfo,
+                           const VkAllocationCallbacks *pAllocator,
+                           VkShaderModule *pShaderModule)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   static int wrapper_no_remove_clip_distance = -1;
-   static int wrapper_no_patch_OpConstComp = -1;
-
-   if (wrapper_no_remove_clip_distance == -1)
-      wrapper_no_remove_clip_distance = getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE") && atoi(getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE"));
-
-   if (wrapper_no_patch_OpConstComp == -1)
-      wrapper_no_patch_OpConstComp = getenv("WRAPPER_NO_PATCH_OPCONSTCOMP") && atoi(getenv("WRAPPER_NO_PATCH_OPCONSTCOMP"));
-      
    VkShaderModuleCreateInfo create_info = *pCreateInfo;
+   uint32_t *code = malloc(pCreateInfo->codeSize);
+   VkResult result;
 
-   simple_mtx_lock(&device->resource_mutex);
+   if (!code)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   if (device->physical->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY) {
-      uint32_t *code = malloc(create_info.codeSize);
-      memcpy(code, create_info.pCode, create_info.codeSize);
-      if (!wrapper_no_patch_OpConstComp) patch_OpConstantComposite_to_OpSpecConstantComposite(code, create_info.codeSize);
-      if (!wrapper_no_remove_clip_distance) remove_ClipDistance_CullDistance(code, &create_info.codeSize);
-      create_info.pCode = code;
-   }
+   memcpy(code, pCreateInfo->pCode, pCreateInfo->codeSize);
+   size_t code_size = pCreateInfo->codeSize;
+   wrapper_shader_driver_patch(device, code, &code_size);
 
-   simple_mtx_unlock(&device->resource_mutex);
+   wrapper_emu_fixup_module(device, &code, &code_size);
+   create_info.codeSize = code_size;
+   create_info.pCode = code;
 
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);
-   
-   return device->dispatch_table.CreateShaderModule(
+
+   result = device->dispatch_table.CreateShaderModule(
       device->dispatch_handle, &create_info, pAllocator, pShaderModule);
-}						   						   
+
+   free(code);
+   if (result == VK_SUCCESS)
+      wrapper_emu_add_shader(device, *pShaderModule,
+                             pCreateInfo->pCode, pCreateInfo->codeSize);
+
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_DestroyShaderModule(VkDevice _device, VkShaderModule shaderModule,
+                            const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   wrapper_emu_remove_shader(device, shaderModule);
+   device->dispatch_table.DestroyShaderModule(device->dispatch_handle,
+                                               shaderModule, pAllocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
+                                uint32_t createInfoCount,
+                                const VkGraphicsPipelineCreateInfo *pCreateInfos,
+                                const VkAllocationCallbacks *pAllocator,
+                                VkPipeline *pPipelines)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   struct wrapper_emu_rewrite rewrite;
+   const VkGraphicsPipelineCreateInfo *infos =
+      wrapper_emu_rewrite_graphics(device, createInfoCount, pCreateInfos, &rewrite);
+
+   VkResult result = device->dispatch_table.CreateGraphicsPipelines(
+      device->dispatch_handle, pipelineCache, createInfoCount, infos,
+      pAllocator, pPipelines);
+
+   wrapper_emu_rewrite_free(device, &rewrite);
+   return result;
+}
 
 static VkResult
 wrapper_command_buffer_create(struct wrapper_device *device,
@@ -929,127 +738,13 @@ wrapper_AllocateCommandBuffers(VkDevice _device,
 }
 
 VKAPI_ATTR void VKAPI_CALL
-wrapper_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
-							 VkBuffer srcBuffer,
-							 VkImage dstImage,
-							 VkImageLayout dstLayout,
-							 uint32_t regionCount,
-							 const VkBufferImageCopy *pRegions)
+wrapper_CmdCopyBufferToImage(VkCommandBuffer commandBuffer, VkBuffer srcBuffer,
+                             VkImage dstImage, VkImageLayout dstLayout,
+                             uint32_t regionCount, const VkBufferImageCopy *pRegions)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   VkResult res;
-
-   struct wrapper_device *device = wcb->device;
-   struct wrapper_image *wi = get_wrapper_image_from_handle(device, dstImage);   
-   struct wrapper_buffer *wb = get_wrapper_buffer_from_handle(device, srcBuffer);
-   VkFormat format = wi->info.format;
-   int texel_size = get_texel_size_for_format(get_format_for_bcn(format));
-
-   if (!wi || !wb || !is_emulated_bcn(device->physical, format)) {
-      device->dispatch_table.CmdCopyBufferToImage(wcb->dispatch_handle,
-         srcBuffer, dstImage, dstLayout, regionCount, pRegions);
-      return;
-   }
-
-   simple_mtx_lock(&device->resource_mutex);
-   
-   if (!wb->is_mapped) {
-      res = device->dispatch_table.MapMemory(device->dispatch_handle,
-         wb->memory, wb->offset, wb->size, 0, &wb->mapped_address);
-         
-      if (res != VK_SUCCESS) {
-         WRAPPER_LOG(error, "Failed to map source buffer memory, res %d", res);
-         simple_mtx_unlock(&device->resource_mutex);
-         return;
-      }
-
-      wb->is_mapped = 1;
-   }
-   
-   for (int i = 0; i < regionCount; i++) {
-      VkBufferImageCopy copy_region = pRegions[i];
-      int w = copy_region.imageExtent.width;
-      int h = copy_region.imageExtent.height;
-      int offset = copy_region.bufferOffset;
-
-      struct wrapper_buffer *staging_wb = vk_object_zalloc(&device->vk,
-         &device->vk.alloc, sizeof(struct wrapper_buffer), VK_OBJECT_TYPE_BUFFER);
-
-      VkBufferCreateInfo buffer_create_info = {
-         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-         .size = w * h * texel_size,
-         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-         .flags = 0,
-         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-      };
-
-      res = device->dispatch_table.CreateBuffer(device->dispatch_handle,
-         &buffer_create_info, NULL, &staging_wb->dispatch_handle);
-
-      if (res != VK_SUCCESS) {
-         WRAPPER_LOG(error, "Failed to create staging buffer, res %d", res);
-         simple_mtx_unlock(&device->resource_mutex);
-         return;
-      }
-
-      VkMemoryAllocateInfo allocate_info = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .allocationSize = w * h * texel_size,
-         .memoryTypeIndex = wrapper_select_device_memory_type(device,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
-      };
-
-      res = device->dispatch_table.AllocateMemory(device->dispatch_handle,
-         &allocate_info, NULL, &staging_wb->memory);
-
-      if (res != VK_SUCCESS) {
-         WRAPPER_LOG(error, "Failed to allocate staging buffer memory, res %d", res);
-         simple_mtx_unlock(&device->resource_mutex);
-         return;
-      }
-
-      res = device->dispatch_table.BindBufferMemory(device->dispatch_handle,
-         staging_wb->dispatch_handle, staging_wb->memory, 0);
-
-      if (res != VK_SUCCESS) {
-         WRAPPER_LOG(error, "Failed to bind staging buffer memory, res %d", res);
-         simple_mtx_unlock(&device->resource_mutex);
-         return;
-      }
-
-      res = device->dispatch_table.MapMemory(device->dispatch_handle,
-         staging_wb->memory, 0, w * h * texel_size, 0, &staging_wb->mapped_address);
-
-      if (res != VK_SUCCESS) {
-         WRAPPER_LOG(error, "Failed to map staging buffer memory, res %d", res);
-         simple_mtx_unlock(&device->resource_mutex);
-         return;
-      }
-
-      decompress_bcn_format(wb->mapped_address, staging_wb->mapped_address, w, h, format, offset);
-      
-      copy_region.bufferOffset = 0;
-      copy_region.bufferRowLength = 0;
-      copy_region.bufferImageHeight = 0;
-
-      device->dispatch_table.CmdCopyBufferToImage(wcb->dispatch_handle,
-         staging_wb->dispatch_handle, dstImage, dstLayout, 1, &copy_region);
-
-      staging_wb->wcb = wcb;
-      staging_wb->device = device;
-
-      if (wcb->fence)
-         list_add(&staging_wb->link, &wcb->fence->staging_buffers_list);
-   }
-
-   if (wb->is_mapped) {
-      device->dispatch_table.UnmapMemory(device->dispatch_handle,
-         wb->memory);
-
-      wb->is_mapped = 0;
-   }
-
-   simple_mtx_unlock(&device->resource_mutex);
+   wcb->device->dispatch_table.CmdCopyBufferToImage(wcb->dispatch_handle,
+      srcBuffer, dstImage, dstLayout, regionCount, pRegions);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1108,20 +803,9 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
    }
    
    simple_mtx_unlock(&device->resource_mutex);
-   
-   list_for_each_entry_safe(struct wrapper_buffer, wb,
-                            &device->buffer_list, link) {
-      wrapper_buffer_destroy(device, wb, pAllocator);
-   }
-   list_for_each_entry_safe(struct wrapper_image, wi,
-                            &device->image_list, link) {
-      wrapper_image_destroy(device, wi, pAllocator);
-   }
-   list_for_each_entry_safe(struct wrapper_fence, wf,
-                            &device->fence_list, link) {
-      wrapper_fence_destroy(device, wf, pAllocator);
-   }
 
+   wrapper_emu_finish_device(device);
+   
    list_for_each_entry_safe(struct vk_queue, queue, &device->vk.queues, link) {
       vk_queue_finish(queue);
       vk_free2(&device->vk.alloc, pAllocator, queue);
