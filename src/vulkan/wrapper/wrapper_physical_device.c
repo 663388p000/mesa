@@ -113,7 +113,6 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
    static int wrapper_disable_placed = -1;
    static int wrapper_dmaheap_cached = -1;
    static int wrapper_disable_present_wait = -1;
-   int wrapper_emulate_bcn;
    VkResult result;
 
    result = instance->dispatch_table.EnumeratePhysicalDevices(
@@ -181,9 +180,6 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       struct vk_features *supported_features = &pdevice->vk.supported_features;
       pdevice->base_supported_features = *supported_features;
       supported_features->presentId = true;
-      supported_features->multiViewport = true;
-      supported_features->depthClamp = true;
-      supported_features->depthBiasClamp = true;
       if (!wrapper_disable_placed) {
         pdevice->vk.supported_extensions.EXT_map_memory_placed = true;
         pdevice->vk.supported_extensions.KHR_map_memory2 = true;
@@ -196,10 +192,6 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       	supported_features->memoryMapPlaced = false;
       	supported_features->memoryUnmapReserve = false;
       }
-      supported_features->textureCompressionBC = true;
-      supported_features->fillModeNonSolid = true;
-      supported_features->shaderClipDistance = true;
-      supported_features->shaderCullDistance = true;
       if (wrapper_disable_present_wait) {
          WRAPPER_LOG(info, "Disabling present wait");
          supported_features->presentWait = false;
@@ -231,6 +223,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       };
       pdevice->dispatch_table.GetPhysicalDeviceProperties2(
          pdevice->dispatch_handle, &pdevice->properties2);
+      wrapper_emu_init_physical(pdevice);
          
       pdevice->dispatch_table.GetPhysicalDeviceMemoryProperties(
          pdevice->dispatch_handle, &pdevice->memory_properties);
@@ -285,25 +278,6 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          pdevice->vk.supported_extensions.EXT_extended_dynamic_state = false;
          pdevice->vk.supported_extensions.EXT_extended_dynamic_state2 = false;
       }
-
-      char *wrapper_emulate_bcn_env = getenv("WRAPPER_EMULATE_BCN");
-
-      if (!wrapper_emulate_bcn_env) 
-         wrapper_emulate_bcn = 3;
-      else 
-         wrapper_emulate_bcn = atoi(wrapper_emulate_bcn_env);
-
-      if (wrapper_emulate_bcn >= 3)  {
-         if (pdevice->driver_properties.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
-             driver_version >= VK_MAKE_VERSION(512, 530, 0)) {
-            wrapper_emulate_bcn = (pdevice->base_supported_features.textureCompressionBC) ?
-               0 : 1;
-         } else if (pdevice->driver_properties.driverID == VK_DRIVER_ID_MESA_TURNIP) {
-            wrapper_emulate_bcn = 0;
-         }
-      }
-
-      pdevice->emulate_bcn = wrapper_emulate_bcn;
 
       if (wrapper_dmaheap_cached == -1)
          wrapper_dmaheap_cached = getenv("WRAPPER_DMAHEAP_CACHED") && atoi(getenv("WRAPPER_DMAHEAP_CACHED"));
@@ -391,6 +365,7 @@ wrapper_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
    VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
    pdevice->dispatch_table.GetPhysicalDeviceProperties(
       pdevice->dispatch_handle, pProperties);
+   wrapper_emu_patch_limits(pdevice, &pProperties->limits);
 
    char *device_name_env = getenv("WRAPPER_DEVICE_NAME");
    asprintf(&device_name, "Wrapper(%s)", (device_name_env) ? device_name_env : pProperties->deviceName);
@@ -424,6 +399,7 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
    VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
    pdevice->dispatch_table.GetPhysicalDeviceProperties2(
       pdevice->dispatch_handle, pProperties);
+   wrapper_emu_patch_limits(pdevice, &pProperties->properties.limits);
 
    char *device_name_env = getenv("WRAPPER_DEVICE_NAME");
    asprintf(&device_name, "Wrapper(%s)", (device_name_env) ? device_name_env : pProperties->properties.deviceName);   
@@ -540,205 +516,37 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
 
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice,
-	                                           VkFormat format,
-	                                           VkImageType type,
-	                                           VkImageTiling tiling,
-	                                           VkImageUsageFlags usage,
-	                                           VkImageCreateFlags flags,
-	                                           VkImageFormatProperties *pImageFormatProperties)
+                                                VkFormat format,
+                                                VkImageType type,
+                                                VkImageTiling tiling,
+                                                VkImageUsageFlags usage,
+                                                VkImageCreateFlags flags,
+                                                VkImageFormatProperties *pImageFormatProperties)
 {
    VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
-  
-   switch(format) {
-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:                                    
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC2_SRGB_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
-   case VK_FORMAT_BC3_SRGB_BLOCK:
-   case VK_FORMAT_BC4_UNORM_BLOCK:
-   case VK_FORMAT_BC4_SNORM_BLOCK:
-   case VK_FORMAT_BC5_UNORM_BLOCK:
-   case VK_FORMAT_BC5_SNORM_BLOCK:
-   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-   case VK_FORMAT_BC7_UNORM_BLOCK:
-   case VK_FORMAT_BC7_SRGB_BLOCK:
-      if (pdevice->driver_properties.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY &&
-          format <= 138 && pdevice->emulate_bcn == 3)
-         break;
-             
-      if (pdevice->emulate_bcn < 1)
-         break;
-      
-      if (type & VK_IMAGE_TYPE_1D) {
-         pImageFormatProperties->maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension1D;
-         pImageFormatProperties->maxExtent.height = 1;
-         pImageFormatProperties->maxExtent.depth = 1;
-      }
-      if (type & VK_IMAGE_TYPE_2D) {
-         if (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) {
-            pImageFormatProperties->maxExtent.width = pdevice->properties2.properties.limits.maxImageDimensionCube;
-            pImageFormatProperties->maxExtent.height = pdevice->properties2.properties.limits.maxImageDimensionCube;
-         }
-         else {
-            pImageFormatProperties->maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension2D;
-            pImageFormatProperties->maxExtent.height = pdevice->properties2.properties.limits.maxImageDimension2D;
-         }
-         pImageFormatProperties->maxExtent.depth = 1;
-      }
-      if (type & VK_IMAGE_TYPE_3D) {
-         pImageFormatProperties->maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension3D;
-         pImageFormatProperties->maxExtent.height = pdevice->properties2.properties.limits.maxImageDimension3D;
-         pImageFormatProperties->maxExtent.depth = pdevice->properties2.properties.limits.maxImageDimension3D;
-      }
-      if (tiling & VK_IMAGE_TILING_LINEAR ||
-             tiling & VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-             flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
-             pImageFormatProperties->maxMipLevels = 1;
-      else 
-         pImageFormatProperties->maxMipLevels = log2(
-            pImageFormatProperties->maxExtent.width > pImageFormatProperties->maxExtent.height ? pImageFormatProperties->maxExtent.width :  pImageFormatProperties->maxExtent.height 	
-         );
-    
-      if (tiling & VK_IMAGE_TILING_LINEAR ||
-            ((tiling & VK_IMAGE_TILING_OPTIMAL) && type & VK_IMAGE_TYPE_3D))
-         pImageFormatProperties->maxArrayLayers = 1;
-      else
-         pImageFormatProperties->maxArrayLayers = pdevice->properties2.properties.limits.maxImageArrayLayers;
-      // We do not handle any case here for now
-      pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;      
-      pImageFormatProperties->maxResourceSize = 562949953421312;
-      return VK_SUCCESS;
-   default:
-      break;
-   }
-  
-   return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties(pdevice->dispatch_handle, 
-      format, type, tiling, usage, flags, pImageFormatProperties);  
-}	                                           
+   return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties(
+      pdevice->dispatch_handle, format, type, tiling, usage, flags,
+      pImageFormatProperties);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
-                                                const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
-                                                VkImageFormatProperties2* pImageFormatProperties)
+                                                 const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
+                                                 VkImageFormatProperties2 *pImageFormatProperties)
 {
    VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
-  
-   switch(pImageFormatInfo->format) {
-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:                                    
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC2_SRGB_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
-   case VK_FORMAT_BC3_SRGB_BLOCK:
-   case VK_FORMAT_BC4_UNORM_BLOCK:
-   case VK_FORMAT_BC4_SNORM_BLOCK:
-   case VK_FORMAT_BC5_UNORM_BLOCK:
-   case VK_FORMAT_BC5_SNORM_BLOCK:
-   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-   case VK_FORMAT_BC7_UNORM_BLOCK:
-   case VK_FORMAT_BC7_SRGB_BLOCK:
-      if (pdevice->driver_properties.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY &&
-          pImageFormatInfo->format <= 138 && pdevice->emulate_bcn == 3)
-         break;
-         
-      if (pdevice->emulate_bcn < 1)
-         break;
-      
-      if (pImageFormatInfo->type & VK_IMAGE_TYPE_1D) {
-         pImageFormatProperties->imageFormatProperties.maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension1D;
-         pImageFormatProperties->imageFormatProperties.maxExtent.height = 1;
-         pImageFormatProperties->imageFormatProperties.maxExtent.depth = 1;
-      }
-      if (pImageFormatInfo->type & VK_IMAGE_TYPE_2D) {
-         if (pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) {
-            pImageFormatProperties->imageFormatProperties.maxExtent.width = pdevice->properties2.properties.limits.maxImageDimensionCube;
-            pImageFormatProperties->imageFormatProperties.maxExtent.height = pdevice->properties2.properties.limits.maxImageDimensionCube;
-         }
-         else {
-            pImageFormatProperties->imageFormatProperties.maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension2D;
-            pImageFormatProperties->imageFormatProperties.maxExtent.height = pdevice->properties2.properties.limits.maxImageDimension2D;
-         }
-         pImageFormatProperties->imageFormatProperties.maxExtent.depth = 1;
-      }
-      if (pImageFormatInfo->type & VK_IMAGE_TYPE_3D) {
-         pImageFormatProperties->imageFormatProperties.maxExtent.width = pdevice->properties2.properties.limits.maxImageDimension3D;
-         pImageFormatProperties->imageFormatProperties.maxExtent.height = pdevice->properties2.properties.limits.maxImageDimension3D;
-         pImageFormatProperties->imageFormatProperties.maxExtent.depth = pdevice->properties2.properties.limits.maxImageDimension3D;
-      }
-      // We do not handle the case where vkPhysicalDeviceImageFormatInfo pNext has
-      // a handleType which does not require mipMaps
-      if (pImageFormatInfo->tiling & VK_IMAGE_TILING_LINEAR ||
-             pImageFormatInfo->tiling & VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-             pImageFormatInfo->flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
-             pImageFormatProperties->imageFormatProperties.maxMipLevels = 1;
-      else 
-         pImageFormatProperties->imageFormatProperties.maxMipLevels = log2(
-            pImageFormatProperties->imageFormatProperties.maxExtent.width > pImageFormatProperties->imageFormatProperties.maxExtent.height ? pImageFormatProperties->imageFormatProperties.maxExtent.width :  pImageFormatProperties->imageFormatProperties.maxExtent.height 	
-         );
-    
-      if (pImageFormatInfo->tiling & VK_IMAGE_TILING_LINEAR ||
-            ((pImageFormatInfo->tiling & VK_IMAGE_TILING_OPTIMAL) && pImageFormatInfo->type & VK_IMAGE_TYPE_3D))
-         pImageFormatProperties->imageFormatProperties.maxArrayLayers = 1;
-      else
-         pImageFormatProperties->imageFormatProperties.maxArrayLayers = pdevice->properties2.properties.limits.maxImageArrayLayers;
-      // We do not handle any case here for now
-      pImageFormatProperties->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;      
-      pImageFormatProperties->imageFormatProperties.maxResourceSize = 562949953421312;
-      return VK_SUCCESS;
-   default:
-      break;
-   }
-  
-   return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties2(pdevice->dispatch_handle, 
-      pImageFormatInfo, pImageFormatProperties);
-}                                                
+   return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties2(
+      pdevice->dispatch_handle, pImageFormatInfo, pImageFormatProperties);
+}
 
 VKAPI_ATTR void VKAPI_CALL
 wrapper_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,
-                                            VkFormat format,
-                                            VkFormatProperties* pFormatProperties)
+                                          VkFormat format,
+                                          VkFormatProperties *pFormatProperties)
 {
    VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
-   
-   switch (format) {
-   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
-   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
-   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-   case VK_FORMAT_BC2_UNORM_BLOCK:
-   case VK_FORMAT_BC2_SRGB_BLOCK:
-   case VK_FORMAT_BC3_UNORM_BLOCK:
-   case VK_FORMAT_BC3_SRGB_BLOCK:
-   case VK_FORMAT_BC4_UNORM_BLOCK:
-   case VK_FORMAT_BC4_SNORM_BLOCK:
-   case VK_FORMAT_BC5_UNORM_BLOCK:
-   case VK_FORMAT_BC5_SNORM_BLOCK:
-   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
-   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
-   case VK_FORMAT_BC7_UNORM_BLOCK:
-   case VK_FORMAT_BC7_SRGB_BLOCK:
-      if (pdevice->driver_properties.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY &&
-          format <= 138 && pdevice->emulate_bcn == 3)
-         break;
-         
-      if (pdevice->emulate_bcn > 0) {
-         pFormatProperties->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-         return;
-      }
-      break;
-   default:
-      break;   
-   }
-   
-   pdevice->dispatch_table.GetPhysicalDeviceFormatProperties(pdevice->dispatch_handle, 
-      format, pFormatProperties);  
+   pdevice->dispatch_table.GetPhysicalDeviceFormatProperties(
+      pdevice->dispatch_handle, format, pFormatProperties);
 }
 
 VKAPI_ATTR void VKAPI_CALL
