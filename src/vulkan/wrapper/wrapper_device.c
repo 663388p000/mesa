@@ -99,8 +99,6 @@ static void unlink_vk_struct(VkBaseInStructure *create_info, const VkBaseInStruc
 
 static void patch_image_create_info(VkBaseInStructure *create_info, VkFormat *format) {
    const VkBaseInStructure *current = (VkBaseInStructure *)create_info->pNext;
-   VkBaseInStructure *prev = NULL; 
-
    while (current != NULL) {
       switch(current->sType) {
 	     case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO: {
@@ -113,7 +111,6 @@ static void patch_image_create_info(VkBaseInStructure *create_info, VkFormat *fo
          default:
          	break;
       }
-      prev = (VkBaseInStructure *)current;
 	  current = current->pNext;
    }
 }
