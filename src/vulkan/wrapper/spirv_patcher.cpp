@@ -1,6 +1,8 @@
 #include <vector>
+#include <cstring>
 #include <map>
 #include <unordered_set>
+#include <unordered_map>
 
 #include "spirv_patcher.hpp"
 #include "wrapper_log.h"
@@ -82,6 +84,58 @@ remove_ClipDistance_CullDistance(uint32_t *pCode, size_t *codeSize)
    *codeSize = sizeof(uint32_t) * code.size();
    memcpy(pCode, code.data(), *codeSize);
 }
+
+
+static void
+remove_one_distance(uint32_t *pCode, size_t *codeSize,
+                    uint32_t capability, uint32_t builtin)
+{
+   uint32_t offset = 5;
+   std::vector<uint32_t> code(pCode, pCode + (*codeSize / sizeof(uint32_t)));
+   std::map<uint32_t, uint32_t> instructions;
+
+   while (offset < code.size()) {
+      uint32_t instruction = code[offset];
+      uint32_t length = instruction >> 16;
+      uint32_t opcode = instruction & 0xffffu;
+
+      if (length == 0 || offset + length > code.size())
+         break;
+
+      if (opcode == OpCode::OpCapability && code[offset + 1] == capability)
+         instructions.insert({offset, length});
+
+      if (opcode == OpCode::OpDecorate &&
+          code[offset + 2] == Decoration::Builtin &&
+          code[offset + 3] == builtin)
+         instructions.insert({offset, length});
+
+      offset += length;
+   }
+
+   for (auto it = instructions.rbegin(); it != instructions.rend(); it++)
+      code.erase(code.begin() + it->first, code.begin() + it->first + it->second);
+
+   *codeSize = sizeof(uint32_t) * code.size();
+   memcpy(pCode, code.data(), *codeSize);
+}
+
+void
+remove_ClipDistance(uint32_t *pCode, size_t *codeSize)
+{
+   remove_one_distance(pCode, codeSize,
+                       Capability::ClipDistance,
+                       Decoration::Literals::ClipDistance);
+}
+
+void
+remove_CullDistance(uint32_t *pCode, size_t *codeSize)
+{
+   remove_one_distance(pCode, codeSize,
+                       Capability::CullDistance,
+                       Decoration::Literals::CullDistance);
+}
+
 
 void 
 patch_OpConstantComposite_to_OpSpecConstantComposite(uint32_t *pCode, uint32_t codeSize)
