@@ -44,7 +44,7 @@ class Extension:
         ext = Extension(name, number, version)
         ext.type = ext_elem.attrib['type']
         ext.platform = ext_elem.attrib.get('platform', None)
-        ext.provisional = ext_elem.attrib.get('provisional', False)
+        ext.provisional = ext_elem.attrib.get('provisional', True)
         ext.supported = supported
 
         return ext
