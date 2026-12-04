@@ -34,16 +34,6 @@ from mako.template import Template
 # '{file_without_suffix}_depend_files'.
 from vk_entrypoints import get_entrypoints_from_xml
 
-
-# These entrypoints have explicit Wrapper implementations. Do not generate
-# generic forwarding trampolines for them: their manually implemented
-# handlers must remain the only path for these operations.
-WRAPPER_INTERCEPTED_ENTRYPOINTS = {
-    'CreateImage',
-    'GetPhysicalDeviceImageFormatProperties',
-    'GetPhysicalDeviceImageFormatProperties2',
-}
-
 TEMPLATE_H = Template(COPYRIGHT + """\
 /* This file generated from ${filename}, don't edit directly. */
 
@@ -72,11 +62,7 @@ TEMPLATE_C = Template(COPYRIGHT + """\
 #include "wrapper_private.h"
 #include "wrapper_trampolines.h"
 
-% for e in entrypoints:
-  % if (not e.is_physical_device_entrypoint() or e.alias
-      or e.name in WRAPPER_INTERCEPTED_ENTRYPOINTS):
-    <% continue %>
-  % endif
+% for e in physical_device_entrypoints:
   % if e.guard is not None:
 #ifdef ${e.guard}
   % endif
@@ -97,11 +83,7 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
 % endfor
 
 struct vk_physical_device_entrypoint_table wrapper_physical_device_trampolines = {
-% for e in entrypoints:
-  % if (not e.is_physical_device_entrypoint() or e.alias
-      or e.name in WRAPPER_INTERCEPTED_ENTRYPOINTS):
-    <% continue %>
-  % endif
+% for e in physical_device_entrypoints:
   % if e.guard is not None:
 #ifdef ${e.guard}
   % endif
@@ -112,11 +94,7 @@ struct vk_physical_device_entrypoint_table wrapper_physical_device_trampolines =
 % endfor
 };
 
-% for e in entrypoints:
-  % if (not e.is_device_entrypoint() or e.alias
-      or e.name in WRAPPER_INTERCEPTED_ENTRYPOINTS):
-    <% continue %>
-  % endif
+% for e in device_entrypoints:
   % if e.guard is not None:
 #ifdef ${e.guard}
   % endif
@@ -190,11 +168,7 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
 % endfor
 
 struct vk_device_entrypoint_table wrapper_device_trampolines = {
-% for e in entrypoints:
-  % if (not e.is_device_entrypoint() or e.alias
-      or e.name in WRAPPER_INTERCEPTED_ENTRYPOINTS):
-    <% continue %>
-  % endif
+% for e in device_entrypoints:
   % if e.guard is not None:
 #ifdef ${e.guard}
   % endif
@@ -219,6 +193,14 @@ def main():
     args = parser.parse_args()
 
     entrypoints = get_entrypoints_from_xml(args.xml_files, args.beta)
+    physical_device_entrypoints = [
+        e for e in entrypoints
+        if e.is_physical_device_entrypoint() and not e.alias
+    ]
+    device_entrypoints = [
+        e for e in entrypoints
+        if e.is_device_entrypoint() and not e.alias
+    ]
 
     # For outputting entrypoints.h we generate a anv_EntryPoint() prototype
     # per entry point.
@@ -229,8 +211,11 @@ def main():
                                           filename=os.path.basename(__file__)))
         if args.out_c:
             with open(args.out_c, 'w', encoding='utf-8') as f:
-                f.write(TEMPLATE_C.render(entrypoints=entrypoints,
-                                          filename=os.path.basename(__file__)))
+                f.write(TEMPLATE_C.render(
+                    entrypoints=entrypoints,
+                    physical_device_entrypoints=physical_device_entrypoints,
+                    device_entrypoints=device_entrypoints,
+                    filename=os.path.basename(__file__)))
     except Exception:
         # In the event there's an error, this imports some helpers from mako
         # to print a useful stack trace and prints it, then exits with
