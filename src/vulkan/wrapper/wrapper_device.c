@@ -97,23 +97,6 @@ static void unlink_vk_struct(VkBaseInStructure *create_info, const VkBaseInStruc
    *current = (*current)->pNext;
 }
 
-static void patch_image_create_info(VkBaseInStructure *create_info, VkFormat *format) {
-   const VkBaseInStructure *current = (VkBaseInStructure *)create_info->pNext;
-   while (current != NULL) {
-      switch(current->sType) {
-	     case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO: {
-		    VkImageFormatListCreateInfo *formatCreateInfo = 
-				  (VkImageFormatListCreateInfo *)current;	  
-			formatCreateInfo->viewFormatCount = 1;
-			formatCreateInfo->pViewFormats = format;
-			break;
-         }
-         default:
-         	break;
-      }
-	  current = current->pNext;
-   }
-}
 
 static void process_device_pnext_chain(VkBaseInStructure *create_info, struct wrapper_physical_device *pdevice) {
    const uint32_t api_version = pdevice->properties2.properties.apiVersion;
