@@ -34,6 +34,7 @@ const struct vk_device_extension_table wrapper_filter_extensions =
    .GOOGLE_display_timing = true,
    .KHR_shared_presentable_image = true,
    .EXT_image_compression_control_swapchain = true,
+   .EXT_image_drm_format_modifier = true,
 };
 
 static void
@@ -83,7 +84,6 @@ wrapper_append_required_extensions(const struct vk_device *device,
    REQUIRED_EXTENSION(KHR_timeline_semaphore);
    REQUIRED_EXTENSION(EXT_external_memory_host);
    REQUIRED_EXTENSION(EXT_external_memory_dma_buf);
-   REQUIRED_EXTENSION(EXT_image_drm_format_modifier);
    REQUIRED_EXTENSION(ANDROID_external_memory_android_hardware_buffer);
 #undef REQUIRED_EXTENSION
 }
