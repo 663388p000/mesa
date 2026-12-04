@@ -411,8 +411,19 @@ wrapper_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator, VkImage *pImage)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   return device->dispatch_table.CreateImage(device->dispatch_handle,
-                                              pCreateInfo, pAllocator, pImage);
+   VkResult result = device->dispatch_table.CreateImage(device->dispatch_handle,
+                                                         pCreateInfo, pAllocator, pImage);
+   if (result != VK_SUCCESS) {
+      WRAPPER_LOG(error,
+         "vkCreateImage failed: result=%d type=%u format=%u extent=%ux%ux%u "
+         "mips=%u layers=%u samples=%u usage=0x%x tiling=%u flags=0x%x",
+         result, pCreateInfo->imageType, pCreateInfo->format,
+         pCreateInfo->extent.width, pCreateInfo->extent.height,
+         pCreateInfo->extent.depth, pCreateInfo->mipLevels,
+         pCreateInfo->arrayLayers, pCreateInfo->samples,
+         pCreateInfo->usage, pCreateInfo->tiling, pCreateInfo->flags);
+   }
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
