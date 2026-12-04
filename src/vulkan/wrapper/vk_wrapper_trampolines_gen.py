@@ -34,6 +34,16 @@ from mako.template import Template
 # '{file_without_suffix}_depend_files'.
 from vk_entrypoints import get_entrypoints_from_xml
 
+
+# These entrypoints have explicit Wrapper implementations. Do not generate
+# generic forwarding trampolines for them: their manually implemented
+# handlers must remain the only path for these operations.
+WRAPPER_INTERCEPTED_ENTRYPOINTS = {
+    'CreateImage',
+    'GetPhysicalDeviceImageFormatProperties',
+    'GetPhysicalDeviceImageFormatProperties2',
+}
+
 TEMPLATE_H = Template(COPYRIGHT + """\
 /* This file generated from ${filename}, don't edit directly. */
 
@@ -63,7 +73,8 @@ TEMPLATE_C = Template(COPYRIGHT + """\
 #include "wrapper_trampolines.h"
 
 % for e in entrypoints:
-  % if not e.is_physical_device_entrypoint() or e.alias:
+  % if (not e.is_physical_device_entrypoint() or e.alias
+      or e.name in WRAPPER_INTERCEPTED_ENTRYPOINTS):
     <% continue %>
   % endif
   % if e.guard is not None:
@@ -87,7 +98,8 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
 
 struct vk_physical_device_entrypoint_table wrapper_physical_device_trampolines = {
 % for e in entrypoints:
-  % if not e.is_physical_device_entrypoint() or e.alias:
+  % if (not e.is_physical_device_entrypoint() or e.alias
+      or e.name in WRAPPER_INTERCEPTED_ENTRYPOINTS):
     <% continue %>
   % endif
   % if e.guard is not None:
@@ -101,7 +113,8 @@ struct vk_physical_device_entrypoint_table wrapper_physical_device_trampolines =
 };
 
 % for e in entrypoints:
-  % if not e.is_device_entrypoint() or e.alias:
+  % if (not e.is_device_entrypoint() or e.alias
+      or e.name in WRAPPER_INTERCEPTED_ENTRYPOINTS):
     <% continue %>
   % endif
   % if e.guard is not None:
@@ -178,7 +191,8 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
 
 struct vk_device_entrypoint_table wrapper_device_trampolines = {
 % for e in entrypoints:
-  % if not e.is_device_entrypoint() or e.alias:
+  % if (not e.is_device_entrypoint() or e.alias
+      or e.name in WRAPPER_INTERCEPTED_ENTRYPOINTS):
     <% continue %>
   % endif
   % if e.guard is not None:
