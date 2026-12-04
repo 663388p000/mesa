@@ -264,19 +264,23 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       }
 
       if (pdevice->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY) {
+         /*
+          * Do not fabricate Vulkan capabilities for DXVK. The feature and
+          * extension tables above already contain the result queried from
+          * the underlying Mali driver. Native support is passed through;
+          * unsupported features remain unsupported unless wrapper_emu.c
+          * provides a real implementation.
+          */
          if (strstr(engine_name, "DXVK")) {
-            WRAPPER_LOG(info, "Faking VK_EXT_robustness2");
-            pdevice->vk.supported_extensions.EXT_robustness2 = true;
-            WRAPPER_LOG(info, "Faking dualSrcBlend feature");
-            supported_features->dualSrcBlend = true;
-         	WRAPPER_LOG(info, "Faking multiDrawIndirect feature");
-            supported_features->multiDrawIndirect = true;
+            WRAPPER_LOG(info, "VK_EXT_robustness2: %s",
+               pdevice->base_supported_extensions.EXT_robustness2 ? "native" : "unsupported");
+            WRAPPER_LOG(info, "dualSrcBlend: %s",
+               pdevice->base_supported_features.dualSrcBlend ? "native" : "unsupported");
+            WRAPPER_LOG(info, "multiDrawIndirect: %s",
+               pdevice->base_supported_features.multiDrawIndirect ? "native" : "unsupported");
          }
          WRAPPER_LOG(info, "Disabling VK_EXT_calibrated_timestamps");
          pdevice->vk.supported_extensions.EXT_calibrated_timestamps = false;
-         WRAPPER_LOG(info, "Disabling VK_EXT_extended_dynamic_state and VK_EXT_extended_dynamic_state2");
-         pdevice->vk.supported_extensions.EXT_extended_dynamic_state = false;
-         pdevice->vk.supported_extensions.EXT_extended_dynamic_state2 = false;
       }
 
       if (wrapper_dmaheap_cached == -1)
