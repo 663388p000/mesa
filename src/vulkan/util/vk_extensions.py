@@ -17,7 +17,7 @@ class Extension:
         self.type = None
         self.number = number
         self.platform = None
-        self.provisional = False
+        self.provisional = True 
         self.ext_version = int(ext_version)
         self.supported = []
 
