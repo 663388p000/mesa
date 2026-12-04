@@ -1,4 +1,7 @@
 #include <sys/stat.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdbool.h>
 
 #include "wrapper_private.h"
 #include "wrapper_log.h"
@@ -34,15 +37,30 @@ const struct vk_device_extension_table wrapper_filter_extensions =
    .GOOGLE_display_timing = true,
    .KHR_shared_presentable_image = true,
    .EXT_image_compression_control_swapchain = true,
-   .EXT_image_drm_format_modifier = true,
 };
 
-static void
+static bool
+wrapper_append_extension(uint32_t *count, const char **extensions,
+                         const char *name)
+{
+   for (uint32_t i = 0; i < *count; i++) {
+      if (strcmp(extensions[i], name) == 0)
+         return true;
+   }
+
+   if (*count >= VK_DEVICE_EXTENSION_COUNT)
+      return false;
+
+   extensions[(*count)++] = name;
+   return true;
+}
+
+static bool
 wrapper_filter_enabled_extensions(const struct wrapper_device *device,
                                   uint32_t *enable_extension_count,
                                   const char **enable_extensions)
 {
-   for (int idx = 0; idx < VK_DEVICE_EXTENSION_COUNT; idx++) {
+   for (uint32_t idx = 0; idx < VK_DEVICE_EXTENSION_COUNT; idx++) {
       if (!device->vk.enabled_extensions.extensions[idx])
          continue;
 
@@ -55,20 +73,26 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
       if (wrapper_filter_extensions.extensions[idx])
          continue;
 
-      enable_extensions[(*enable_extension_count)++] =
-         vk_device_extensions[idx].extensionName;
+      if (!wrapper_append_extension(enable_extension_count, enable_extensions,
+                                    vk_device_extensions[idx].extensionName))
+         return false;
    }
+
+   return true;
 }
 
-static inline void
+static bool
 wrapper_append_required_extensions(const struct vk_device *device,
-                                  uint32_t *count,
-                                  const char **exts) {
+                                   uint32_t *count,
+                                   const char **extensions)
+{
 #define REQUIRED_EXTENSION(name) \
-   if (device->physical->supported_extensions.name) { \
-      exts[(*count)++] = "VK_" #name; \
-   }
-   
+   do { \
+      if (device->physical->supported_extensions.name && \
+          !wrapper_append_extension(count, extensions, "VK_" #name)) \
+         return false; \
+   } while (0)
+
    REQUIRED_EXTENSION(KHR_external_fence);
    REQUIRED_EXTENSION(KHR_external_semaphore);
    REQUIRED_EXTENSION(KHR_external_memory);
@@ -77,70 +101,18 @@ wrapper_append_required_extensions(const struct vk_device *device,
    REQUIRED_EXTENSION(KHR_external_memory_fd);
    REQUIRED_EXTENSION(KHR_dedicated_allocation);
    REQUIRED_EXTENSION(EXT_queue_family_foreign);
-   REQUIRED_EXTENSION(KHR_maintenance1)
-   REQUIRED_EXTENSION(KHR_maintenance2)
-   REQUIRED_EXTENSION(KHR_image_format_list)
+   REQUIRED_EXTENSION(KHR_maintenance1);
+   REQUIRED_EXTENSION(KHR_maintenance2);
+   REQUIRED_EXTENSION(KHR_image_format_list);
    REQUIRED_EXTENSION(KHR_swapchain);
    REQUIRED_EXTENSION(KHR_timeline_semaphore);
    REQUIRED_EXTENSION(EXT_external_memory_host);
    REQUIRED_EXTENSION(EXT_external_memory_dma_buf);
+   REQUIRED_EXTENSION(EXT_image_drm_format_modifier);
    REQUIRED_EXTENSION(ANDROID_external_memory_android_hardware_buffer);
 #undef REQUIRED_EXTENSION
-}
 
-static void unlink_vk_struct(VkBaseInStructure *create_info, const VkBaseInStructure **current, VkBaseInStructure **prev) {
-   if (!*prev) 
-      create_info->pNext = (*current)->pNext;
-   else
-      (*prev)->pNext = (*current)->pNext;                                                
-
-   *current = (*current)->pNext;
-}
-
-
-static void process_device_pnext_chain(VkBaseInStructure *create_info, struct wrapper_physical_device *pdevice) {
-   const uint32_t api_version = pdevice->properties2.properties.apiVersion;
-   const VkBaseInStructure *current = (VkBaseInStructure *)create_info->pNext;
-   VkBaseInStructure *prev = NULL;
-
-   while (current != NULL) {
-      switch(current->sType) {
-          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT: {
-             VkPhysicalDeviceTransformFeedbackFeaturesEXT *transform_features =
-                (VkPhysicalDeviceTransformFeedbackFeaturesEXT *)current;
-             transform_features->geometryStreams &= pdevice->base_supported_features.geometryStreams;
-             break;
-          }
-          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
-             if (pdevice->base_supported_extensions.EXT_robustness2)
-                break;
-             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceRobustness2FeaturesEXT from pNext chain");
-             unlink_vk_struct(create_info, &current, &prev);
-             continue;
-          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
-             if (api_version >= VK_MAKE_VERSION(1, 1, 0))
-                break;
-             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceVulkan11Features from pNext chain");
-             unlink_vk_struct(create_info, &current, &prev);
-             continue;
-          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
-             if (api_version >= VK_MAKE_VERSION(1, 2, 0))
-                break;
-             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceVulkan12Features from pNext chain");
-             unlink_vk_struct(create_info, &current, &prev);
-             continue;
-          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
-             if (api_version >= VK_MAKE_VERSION(1, 3, 0))
-                break;
-             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceVulkan13Features from pNext chain");
-             unlink_vk_struct(create_info, &current, &prev);
-             continue;
-          default:
-             break;
-      }
-      prev = (VkBaseInStructure *)current;
-      current = current->pNext;
-   }
+   return true;
 }
 
 static VkResult
@@ -199,12 +171,11 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    VkDeviceCreateInfo wrapper_create_info = *pCreateInfo;
    struct vk_device_dispatch_table dispatch_table;
    struct wrapper_device *device;
-   VkPhysicalDeviceFeatures2 *pdf2 = NULL;
    VkPhysicalDeviceFeatures *pdf = NULL;
+   VkPhysicalDeviceFeatures2 *pdf2 = NULL;
    VkPhysicalDeviceFeatures enabled_features_copy;
    VkPhysicalDeviceFeatures2 enabled_features2_copy;
    VkResult result;
-   static int wrapper_safe_create_device = -1;
 
    device = vk_zalloc2(&physical_device->instance->vk.alloc, pAllocator,
                        sizeof(*device), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
@@ -248,10 +219,14 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       device->vk.enabled_extensions.EXT_depth_clip_enable &&
       device->vk.enabled_features.depthClipEnable;
 
-   wrapper_filter_enabled_extensions(device,
-      &wrapper_enable_extension_count, wrapper_enable_extensions);
-   wrapper_append_required_extensions(&device->vk,
-      &wrapper_enable_extension_count, wrapper_enable_extensions);
+   if (!wrapper_filter_enabled_extensions(device,
+         &wrapper_enable_extension_count, wrapper_enable_extensions) ||
+       !wrapper_append_required_extensions(&device->vk,
+         &wrapper_enable_extension_count, wrapper_enable_extensions)) {
+      WRAPPER_LOG(error, "Device extension list exceeds VK_DEVICE_EXTENSION_COUNT");
+      wrapper_DestroyDevice(wrapper_device_to_handle(device), &device->vk.alloc);
+      return vk_error(physical_device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    wrapper_create_info.enabledExtensionCount = wrapper_enable_extension_count;
    wrapper_create_info.ppEnabledExtensionNames = wrapper_enable_extensions;
@@ -262,31 +237,26 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       pdf = &enabled_features_copy;
    }
 
-   /* Clone the Features2 node before masking unsupported driver features. */
-   VkBaseInStructure *prev_feature = NULL;
-   VkBaseInStructure *feature_node = (VkBaseInStructure *)wrapper_create_info.pNext;
-   while (feature_node) {
-      if (feature_node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
-         enabled_features2_copy = *(VkPhysicalDeviceFeatures2 *)feature_node;
-         if (prev_feature)
-            prev_feature->pNext = (const VkBaseInStructure *)&enabled_features2_copy;
-         else
-            wrapper_create_info.pNext = &enabled_features2_copy;
-         pdf2 = &enabled_features2_copy;
-         break;
-      }
-      prev_feature = feature_node;
-      feature_node = (VkBaseInStructure *)feature_node->pNext;
+   /* Features2 is commonly the first pNext node. Copy it locally before
+    * masking driver-unsupported core features; never write into app memory.
+    * If it is nested behind another structure, leave the original chain intact.
+    */
+   if (wrapper_create_info.pNext &&
+       ((const VkBaseInStructure *)wrapper_create_info.pNext)->sType ==
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+      enabled_features2_copy =
+         *(const VkPhysicalDeviceFeatures2 *)wrapper_create_info.pNext;
+      wrapper_create_info.pNext = &enabled_features2_copy;
+      pdf2 = &enabled_features2_copy;
    }
-            
+
 #define DISABLE_FEATURE(f) \
-if (pdf && pdf->f) { \
-   pdf->f &= physical_device->base_supported_features.f; \
-} \
-\
-if (pdf2 && pdf2->features.f) { \
-   pdf2->features.f &= physical_device->base_supported_features.f; \
-}
+   do { \
+      if (pdf && pdf->f) \
+         pdf->f &= physical_device->base_supported_features.f; \
+      if (pdf2 && pdf2->features.f) \
+         pdf2->features.f &= physical_device->base_supported_features.f; \
+   } while (0)
 
    DISABLE_FEATURE(textureCompressionBC);
    DISABLE_FEATURE(multiViewport);
@@ -300,37 +270,25 @@ if (pdf2 && pdf2->features.f) { \
 
 #undef DISABLE_FEATURE
 
-   process_device_pnext_chain((VkBaseInStructure *)&wrapper_create_info, device->physical);
-
    if (WRAPPER_LOG_LEVEL(info)) {
       for (int i = 0; i < wrapper_enable_extension_count; i++) {
          WRAPPER_LOG(info, "Enabling device extension %s", wrapper_enable_extensions[i]);
       }
    }
 
-   if (wrapper_safe_create_device == -1) {
-      wrapper_safe_create_device = getenv("WRAPPER_SAFE_CREATE_DEVICE") ? atoi(getenv("WRAPPER_SAFE_CREATE_DEVICE")) : 1;
-   }
-   
+   /* Keep the application's pNext chain untouched. In particular, never
+    * retry with pNext = NULL: doing so silently drops requested features and
+    * extension structures while the wrapper still believes they were enabled.
+    */
    result = physical_device->dispatch_table.CreateDevice(
       physical_device->dispatch_handle, &wrapper_create_info,
-         pAllocator, &device->dispatch_handle);
+      pAllocator, &device->dispatch_handle);
 
    if (result != VK_SUCCESS) {
-      if (wrapper_safe_create_device) {
-         WRAPPER_LOG(info, "Forcing device creation with a NULL pNext chain");
-         wrapper_create_info.pNext = NULL;
-         result = physical_device->dispatch_table.CreateDevice(
-            physical_device->dispatch_handle, &wrapper_create_info,
-               pAllocator, &device->dispatch_handle);
-      }
-      
-      if (result != VK_SUCCESS) {
-         WRAPPER_LOG(error, "Failed driver createDevice, res %d", result);
-         wrapper_DestroyDevice(wrapper_device_to_handle(device),
-                               &device->vk.alloc);
-         return vk_error(physical_device, result);
-      }
+      WRAPPER_LOG(error, "Failed driver createDevice, res %d", result);
+      wrapper_DestroyDevice(wrapper_device_to_handle(device),
+                            &device->vk.alloc);
+      return vk_error(physical_device, result);
    }
 
    void *gdpa = physical_device->instance->dispatch_table.GetInstanceProcAddr(
@@ -394,19 +352,8 @@ wrapper_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator, VkImage *pImage)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   VkResult result = device->dispatch_table.CreateImage(device->dispatch_handle,
-                                                         pCreateInfo, pAllocator, pImage);
-   if (result != VK_SUCCESS) {
-      WRAPPER_LOG(error,
-         "vkCreateImage failed: result=%d type=%u format=%u extent=%ux%ux%u "
-         "mips=%u layers=%u samples=%u usage=0x%x tiling=%u flags=0x%x",
-         result, pCreateInfo->imageType, pCreateInfo->format,
-         pCreateInfo->extent.width, pCreateInfo->extent.height,
-         pCreateInfo->extent.depth, pCreateInfo->mipLevels,
-         pCreateInfo->arrayLayers, pCreateInfo->samples,
-         pCreateInfo->usage, pCreateInfo->tiling, pCreateInfo->flags);
-   }
-   return result;
+   return device->dispatch_table.CreateImage(device->dispatch_handle,
+                                              pCreateInfo, pAllocator, pImage);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -461,29 +408,48 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
                     const VkSubmitInfo* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
-   VkSubmitInfo wrapper_submits[submitCount];
-   VkCommandBuffer *command_buffers;
+   VkSubmitInfo *wrapper_submits;
    VkResult result;
-   for (int i = 0; i < submitCount; i++) {
+
+   if (submitCount == 0)
+      return queue->device->dispatch_table.QueueSubmit(
+         queue->dispatch_handle, submitCount, pSubmits, fence);
+
+   wrapper_submits = calloc(submitCount, sizeof(*wrapper_submits));
+   if (!wrapper_submits)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   for (uint32_t i = 0; i < submitCount; i++) {
       const VkSubmitInfo *submit_info = &pSubmits[i];
-      command_buffers = malloc(sizeof(VkCommandBuffer) *
-         submit_info->commandBufferCount);
-      for (int j = 0; j < submit_info->commandBufferCount; j++) {
+      wrapper_submits[i] = *submit_info;
+      wrapper_submits[i].pCommandBuffers = NULL;
+
+      if (submit_info->commandBufferCount == 0)
+         continue;
+
+      VkCommandBuffer *command_buffers = calloc(
+         submit_info->commandBufferCount, sizeof(*command_buffers));
+      if (!command_buffers) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto cleanup;
+      }
+
+      for (uint32_t j = 0; j < submit_info->commandBufferCount; j++) {
          VK_FROM_HANDLE(wrapper_command_buffer, wcb,
                         submit_info->pCommandBuffers[j]);
          command_buffers[j] = wcb->dispatch_handle;
-         
       }
-      wrapper_submits[i] = pSubmits[i];
+
       wrapper_submits[i].pCommandBuffers = command_buffers;
    }
 
    result = queue->device->dispatch_table.QueueSubmit(
       queue->dispatch_handle, submitCount, wrapper_submits, fence);
 
-   for (int i = 0; i < submitCount; i++)
+cleanup:
+   for (uint32_t i = 0; i < submitCount; i++)
       free((void *)wrapper_submits[i].pCommandBuffers);
-
+   free(wrapper_submits);
    return result;
 }
 
@@ -492,29 +458,49 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
                      const VkSubmitInfo2* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
-   VkSubmitInfo2 wrapper_submits[submitCount];
-   VkCommandBufferSubmitInfo *command_buffers;
+   VkSubmitInfo2 *wrapper_submits;
    VkResult result;
-   for (int i = 0; i < submitCount; i++) {
+
+   if (submitCount == 0)
+      return queue->device->dispatch_table.QueueSubmit2(
+         queue->dispatch_handle, submitCount, pSubmits, fence);
+
+   wrapper_submits = calloc(submitCount, sizeof(*wrapper_submits));
+   if (!wrapper_submits)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   for (uint32_t i = 0; i < submitCount; i++) {
       const VkSubmitInfo2 *submit_info = &pSubmits[i];
-      command_buffers = malloc(sizeof(VkCommandBufferSubmitInfo) *
-         submit_info->commandBufferInfoCount);
-      for (int j = 0; j < submit_info->commandBufferInfoCount; j++) {
+      wrapper_submits[i] = *submit_info;
+      wrapper_submits[i].pCommandBufferInfos = NULL;
+
+      if (submit_info->commandBufferInfoCount == 0)
+         continue;
+
+      VkCommandBufferSubmitInfo *command_buffers = calloc(
+         submit_info->commandBufferInfoCount, sizeof(*command_buffers));
+      if (!command_buffers) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto cleanup;
+      }
+
+      for (uint32_t j = 0; j < submit_info->commandBufferInfoCount; j++) {
          VK_FROM_HANDLE(wrapper_command_buffer, wcb,
                         submit_info->pCommandBufferInfos[j].commandBuffer);
-         command_buffers[j] = pSubmits[i].pCommandBufferInfos[j];
+         command_buffers[j] = submit_info->pCommandBufferInfos[j];
          command_buffers[j].commandBuffer = wcb->dispatch_handle;
       }
-      wrapper_submits[i] = pSubmits[i];
+
       wrapper_submits[i].pCommandBufferInfos = command_buffers;
    }
 
    result = queue->device->dispatch_table.QueueSubmit2(
       queue->dispatch_handle, submitCount, wrapper_submits, fence);
 
-   for (int i = 0; i < submitCount; i++)
+cleanup:
+   for (uint32_t i = 0; i < submitCount; i++)
       free((void *)wrapper_submits[i].pCommandBufferInfos);
-
+   free(wrapper_submits);
    return result;
 }
 
