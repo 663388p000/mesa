@@ -57,25 +57,27 @@ wrapper_append_extension(uint32_t *count, const char **extensions,
    return true;
 }
 
+/*
+ * Keep application-requested and wrapper-required extensions independent.
+ * vkCreateDevice accepts one array, so they are merged only into a temporary
+ * driver-facing list immediately before the driver call.
+ */
 static bool
-wrapper_filter_enabled_extensions(const struct wrapper_device *device,
-                                  uint32_t *enable_extension_count,
-                                  const char **enable_extensions)
+wrapper_collect_app_extensions(const struct wrapper_device *device,
+                               uint32_t *count,
+                               const char **extensions)
 {
    for (uint32_t idx = 0; idx < VK_DEVICE_EXTENSION_COUNT; idx++) {
       if (!device->vk.enabled_extensions.extensions[idx])
          continue;
-
       if (!device->physical->base_supported_extensions.extensions[idx])
          continue;
-
       if (wrapper_device_extensions.extensions[idx])
          continue;
-
       if (wrapper_filter_extensions.extensions[idx])
          continue;
 
-      if (!wrapper_append_extension(enable_extension_count, enable_extensions,
+      if (!wrapper_append_extension(count, extensions,
                                     vk_device_extensions[idx].extensionName))
          return false;
    }
@@ -84,15 +86,15 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
 }
 
 static bool
-wrapper_append_required_extensions(const struct vk_device *device,
-                                   uint32_t *count,
-                                   const char **extensions)
+wrapper_collect_required_extensions(const struct vk_device *device,
+                                    uint32_t *count,
+                                    const char **extensions)
 {
-#define REQUIRED_EXTENSION(name) \
-   do { \
-      if (device->physical->supported_extensions.name && \
-          !wrapper_append_extension(count, extensions, "VK_" #name)) \
-         return false; \
+#define REQUIRED_EXTENSION(name) \\
+   do { \\
+      if (device->physical->supported_extensions.name && \\
+          !wrapper_append_extension(count, extensions, "VK_" #name)) \\
+         return false; \\
    } while (0)
 
    REQUIRED_EXTENSION(KHR_external_fence);
@@ -104,14 +106,40 @@ wrapper_append_required_extensions(const struct vk_device *device,
    REQUIRED_EXTENSION(KHR_dedicated_allocation);
    REQUIRED_EXTENSION(EXT_queue_family_foreign);
    REQUIRED_EXTENSION(KHR_maintenance1);
-   REQUIRED_EXTENSION(KHR_maintenance2);
-   REQUIRED_EXTENSION(KHR_image_format_list);
+   /* maintenance2 and image_format_list are not wrapper requirements.
+    * Forward them only when the application requests them.
+    */
    REQUIRED_EXTENSION(KHR_swapchain);
    REQUIRED_EXTENSION(KHR_timeline_semaphore);
    REQUIRED_EXTENSION(EXT_external_memory_host);
    REQUIRED_EXTENSION(EXT_external_memory_dma_buf);
    REQUIRED_EXTENSION(ANDROID_external_memory_android_hardware_buffer);
 #undef REQUIRED_EXTENSION
+
+   return true;
+}
+
+static bool
+wrapper_merge_driver_extensions(uint32_t app_count,
+                                const char **app_extensions,
+                                uint32_t wrapper_count,
+                                const char **wrapper_extensions,
+                                uint32_t *driver_count,
+                                const char **driver_extensions)
+{
+   *driver_count = 0;
+
+   for (uint32_t i = 0; i < app_count; i++) {
+      if (!wrapper_append_extension(driver_count, driver_extensions,
+                                    app_extensions[i]))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < wrapper_count; i++) {
+      if (!wrapper_append_extension(driver_count, driver_extensions,
+                                    wrapper_extensions[i]))
+         return false;
+   }
 
    return true;
 }
@@ -167,8 +195,12 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
                      VkDevice* pDevice)
 {
    VK_FROM_HANDLE(wrapper_physical_device, physical_device, physicalDevice);
-   const char *wrapper_enable_extensions[VK_DEVICE_EXTENSION_COUNT];
-   uint32_t wrapper_enable_extension_count = 0;
+   const char *app_enabled_extensions[VK_DEVICE_EXTENSION_COUNT];
+   const char *wrapper_required_extensions[VK_DEVICE_EXTENSION_COUNT];
+   const char *driver_enabled_extensions[VK_DEVICE_EXTENSION_COUNT];
+   uint32_t app_extension_count = 0;
+   uint32_t wrapper_extension_count = 0;
+   uint32_t driver_extension_count = 0;
    VkDeviceCreateInfo wrapper_create_info = *pCreateInfo;
    struct vk_device_dispatch_table dispatch_table;
    struct wrapper_device *device;
@@ -220,17 +252,23 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       device->vk.enabled_extensions.EXT_depth_clip_enable &&
       device->vk.enabled_features.depthClipEnable;
 
-   if (!wrapper_filter_enabled_extensions(device,
-         &wrapper_enable_extension_count, wrapper_enable_extensions) ||
-       !wrapper_append_required_extensions(&device->vk,
-         &wrapper_enable_extension_count, wrapper_enable_extensions)) {
+   if (!wrapper_collect_app_extensions(device, &app_extension_count,
+                                       app_enabled_extensions) ||
+       !wrapper_collect_required_extensions(&device->vk, &wrapper_extension_count,
+                                            wrapper_required_extensions) ||
+       !wrapper_merge_driver_extensions(app_extension_count,
+                                         app_enabled_extensions,
+                                         wrapper_extension_count,
+                                         wrapper_required_extensions,
+                                         &driver_extension_count,
+                                         driver_enabled_extensions)) {
       WRAPPER_LOG(error, "Device extension list exceeds VK_DEVICE_EXTENSION_COUNT");
       wrapper_DestroyDevice(wrapper_device_to_handle(device), &device->vk.alloc);
       return vk_error(physical_device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   wrapper_create_info.enabledExtensionCount = wrapper_enable_extension_count;
-   wrapper_create_info.ppEnabledExtensionNames = wrapper_enable_extensions;
+   wrapper_create_info.enabledExtensionCount = driver_extension_count;
+   wrapper_create_info.ppEnabledExtensionNames = driver_enabled_extensions;
    
    if (pCreateInfo->pEnabledFeatures) {
       enabled_features_copy = *pCreateInfo->pEnabledFeatures;
@@ -272,8 +310,11 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
 #undef DISABLE_FEATURE
 
    if (WRAPPER_LOG_LEVEL(info)) {
-      for (int i = 0; i < wrapper_enable_extension_count; i++) {
-         WRAPPER_LOG(info, "Enabling device extension %s", wrapper_enable_extensions[i]);
+      WRAPPER_LOG(info, "Application requested %u device extensions; wrapper requires %u",
+                  app_extension_count, wrapper_extension_count);
+      for (uint32_t i = 0; i < driver_extension_count; i++) {
+         WRAPPER_LOG(info, "Enabling device extension %s",
+                     driver_enabled_extensions[i]);
       }
    }
 
