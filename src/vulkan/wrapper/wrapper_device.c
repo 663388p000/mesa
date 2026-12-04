@@ -90,13 +90,13 @@ wrapper_collect_required_extensions(const struct vk_device *device,
                                     uint32_t *count,
                                     const char **extensions)
 {
-#define REQUIRED_EXTENSION(name) \\
-   do { \\
-      if (device->physical->supported_extensions.name && \\
-          !wrapper_append_extension(count, extensions, "VK_" #name)) \\
-         return false; \\
+#define REQUIRED_EXTENSION(name) \
+   do { \
+      if (device->physical->supported_extensions.name && \
+          !wrapper_append_extension(count, extensions, "VK_" #name)) \
+         return false; \
    } while (0)
-
+         
    REQUIRED_EXTENSION(KHR_external_fence);
    REQUIRED_EXTENSION(KHR_external_semaphore);
    REQUIRED_EXTENSION(KHR_external_memory);
