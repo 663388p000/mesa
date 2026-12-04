@@ -212,14 +212,32 @@ def filter_api(elem, api):
 
     return api in elem.attrib['api'].split(',')
 
+def has_structextends(_type, required_extends):
+    """Return whether a registry structure extends every requested type.
+
+    The Vulkan registry stores structextends as a comma-separated list.
+    Do not depend on a particular ordering or on there being exactly two
+    extension points.
+    """
+    extends = {
+        item.strip()
+        for item in _type.attrib.get('structextends', '').split(',')
+        if item.strip()
+    }
+    return set(required_extends).issubset(extends)
+
+
 def get_feature_structs(doc, api, beta):
     feature_structs = OrderedDict()
 
     required = get_all_required(doc, 'type', api, beta)
 
-    # parse all struct types where structextends VkPhysicalDeviceFeatures2
+    # Parse feature structures accepted in both Features2 queries and
+    # VkDeviceCreateInfo pNext chains.
     for _type in doc.findall('./types/type[@category="struct"]'):
-        if _type.attrib.get('structextends') != 'VkPhysicalDeviceFeatures2,VkDeviceCreateInfo':
+        if not has_structextends(
+            _type, ('VkPhysicalDeviceFeatures2', 'VkDeviceCreateInfo')
+        ):
             continue
         if _type.attrib['name'] not in required:
             continue
